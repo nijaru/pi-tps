@@ -2,7 +2,7 @@
 
 Per-request latency and throughput timing for [pi](https://github.com/earendil-works/pi).
 
-When enabled, pi-tps shows one timing line below each completed assistant response that streams visible text, including responses that also call tools:
+When enabled, pi-tps shows timing averages in Pi’s footer without adding rows to the transcript:
 
 ```text
 ⏱ 8.82s · 27.2 tok/s (stream)
@@ -17,9 +17,9 @@ These throughput windows measure different things; neither is a visible-text-onl
 
 The footer shows mean visible-text latency and pooled throughput (total output tokens divided by total measured time) for the active branch since the last reset. A `mixed` footer combines both timing windows; don’t use it to compare raw generation speeds.
 
-Previously saved rows retain their original latency to the first thinking or text delta. The footer uses that older latency only until visible-text measurements exist; it never blends the two latency definitions. Throughput includes both old and new rows.
+Previously saved metrics retain their original latency to the first thinking or text delta. The footer uses that older latency only until visible-text measurements exist; it never blends the two definitions. Throughput includes both old and new metrics.
 
-Codemode follows the same rules as any other tool: a response with prose and a tool call can get a row, but tool-only responses, tool execution, and nested model calls are not timed. Responses without a non-blank text delta and failed or aborted responses are also omitted.
+Responses with both prose and tool calls count toward the footer. Tool-only responses, tool execution, nested model calls, and failed or aborted responses do not.
 
 ## Usage
 
@@ -33,7 +33,7 @@ Codemode follows the same rules as any other tool: a response with prose and a t
 
 Timing state and measurements persist with the session and follow the active branch after `/reload` or `/tree` navigation. `/tps reset` clears the session averages and stays cleared across reloads and branch navigation. The last on/off value is also saved under the agent config directory (`~/.pi/agent/extensions/pi-tps.json` by default), so new sessions start with timing as it was last set. If that default cannot be saved, the toggle reports an error and leaves the session unchanged.
 
-Turning timing off discards any unfinished measurement and clears the footer right away. Saved timing rows remain visible, including after `/reload`, `/resume`, and `/tree` navigation.
+Turning timing off discards any unfinished measurement and clears the footer. Saved measurements still count when timing is enabled again.
 
 ## Install
 

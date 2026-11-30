@@ -9,7 +9,6 @@ import {
 	aggregatesFromBranch,
 	chooseRateBasis,
 	emptyAggregates,
-	entryMetricLine,
 	fmtTps,
 	hasVisibleText,
 	isUsableMetric,
@@ -62,7 +61,6 @@ describe("isUsableMetric", () => {
 		for (const field of ["ttftMs", "firstTextMs", "rateMs", "outputTokens"] as const) {
 			for (const value of [null, "100", NaN, Infinity]) {
 				const invalid = { ...metric(), [field]: value };
-				expect(entryMetricLine(invalid)).toBeUndefined();
 				expect(aggregatesFromBranch(branch([METRIC_ENTRY, invalid]))).toEqual(emptyAggregates());
 			}
 		}
@@ -268,7 +266,6 @@ describe("metricFromTiming", () => {
 		expect(m.ttftMs).toBe(500);
 		expect(m).toHaveProperty("firstTextMs", 500);
 		expect(m.outputTokens).toBe(100); // reasoning is already included
-		expect(entryMetricLine(m)).toBe("⏱ 0.50s · 20.0 tok/s (request)");
 		expect(m.rateMs).toBe(5000);
 		expect(m.rateBasis).toBe("request");
 	});
@@ -295,19 +292,6 @@ describe("metricFromTiming", () => {
 		const m = metricFromTiming(timing({ firstDeltaMs: undefined, firstTextMs: undefined }), assistantMessage(), 6000);
 		expect(m.ttftMs).toBeUndefined();
 		expect(m.rateMs).toBe(0);
-	});
-});
-
-describe("entryMetricLine", () => {
-	test("preserves the original latency value in old saved rows", () => {
-		const saved = JSON.parse(JSON.stringify(metric()));
-		expect(entryMetricLine(saved)).toBe("⏱ 1.00s · 27.2 tok/s (stream)");
-	});
-	test("returns undefined for non-objects, unusable metrics, and older versions", () => {
-		// Session files are user-editable; none of these may render or throw.
-		for (const data of [undefined, null, "⏱ 1.00s", 3, true, [], {}, metric({ stopReason: "aborted" }), { ...metric(), version: 2 }]) {
-			expect(entryMetricLine(data)).toBeUndefined();
-		}
 	});
 });
 

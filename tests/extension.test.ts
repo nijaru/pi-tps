@@ -19,20 +19,21 @@ function clock() {
 	};
 }
 
-function fixture(active: boolean) {
+function fixture(active: boolean, saved?: Metric) {
 	const handlers = new Map<string, (...args: any[]) => any>();
 	const entries: Array<{ customType: string; data: unknown }> = [];
-	const branch = [{ type: "custom", customType: STATE_ENTRY, data: { active } }];
-	let renderer: any;
+	const branch: Array<{ type: "custom"; customType: string; data: unknown }> = [{ type: "custom", customType: STATE_ENTRY, data: { active } }];
+	if (saved) branch.push({ type: "custom", customType: METRIC_ENTRY, data: saved });
+	const renderers: string[] = [];
 	const statuses: Array<string | undefined> = [];
 	const ctx = { sessionManager: { getBranch: () => branch }, ui: { setStatus: (_key: string, text: string | undefined) => statuses.push(text), notify() {} } };
 	piTps({
 		on: (name: string, handler: any) => handlers.set(name, handler),
 		registerCommand() {},
-		registerEntryRenderer: (_name: string, callback: any) => { renderer = callback; },
+		registerEntryRenderer: (name: string) => renderers.push(name),
 		appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }),
 	} as unknown as ExtensionAPI);
-	return { entries, statuses, emit: async (name: string, event: unknown) => handlers.get(name)?.(event, ctx), row: (metric: Metric) => renderer({ data: metric }, {}, { fg: (_color: string, text: string) => text }) };
+	return { entries, renderers, statuses, emit: async (name: string, event: unknown) => handlers.get(name)?.(event, ctx) };
 }
 
 test("a failed durable toggle reports an error and leaves recording unchanged", () => {
@@ -86,12 +87,15 @@ test("off drops unfinished timing but preserves a response that already complete
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("saved timing rows remain visible when recording is disabled", async () => {
-	const f = fixture(false);
-	await f.emit("session_start", {});
-	const row = f.row({ version: 3, ttftMs: 500, rateMs: 1000, outputTokens: 100, stopReason: "stop", rateBasis: "stream" });
-	expect(row?.render(80).join("\n")).toContain("0.50s · 100 tok/s");
-	expect(f.statuses.at(-1)).toBeUndefined();
+test("saved metrics restore the footer without registering transcript rows", async () => {
+	const saved: Metric = { version: 3, ttftMs: 500, rateMs: 1000, outputTokens: 100, stopReason: "stop", rateBasis: "stream" };
+	const active = fixture(true, saved);
+	await active.emit("session_start", {});
+	expect(active.renderers).toEqual([]);
+	expect(active.statuses.at(-1)).toBe("· ⏱ 0.50s · 100 tok/s (stream)");
+	const inactive = fixture(false, saved);
+	await inactive.emit("session_start", {});
+	expect(inactive.statuses.at(-1)).toBeUndefined();
 });
 
 test("hidden Responses reasoning uses visible-text latency and the full request despite warming activity", async () => {
@@ -153,11 +157,13 @@ test.each([
 	expect(f.entries).toEqual([{ customType: METRIC_ENTRY, data: { version: 3, ttftMs: 200, firstTextMs: 800, rateMs, outputTokens: 1000, stopReason: "stop", rateBasis } }]);
 	const saved = JSON.parse(JSON.stringify(f.entries[0]!.data));
 	const line = `0.80s · ${tps} tok/s (${rateBasis})`;
-	expect(f.row(saved)?.render(100).join("\n")).toContain(line);
+	const resumed = fixture(true, saved);
+	await resumed.emit("session_start", {});
+	expect(resumed.statuses.at(-1)).toBe(`· ⏱ ${line}`);
 	expect(f.statuses.at(-1)).toBe(`· ⏱ ${line}`);
 });
 
-test("rows follow visible text, not turn endings", async () => {
+test("measurements follow visible text, not turn endings", async () => {
 	const f = fixture(true);
 	const tick = clock();
 	await f.emit("session_start", {});

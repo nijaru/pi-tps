@@ -7,7 +7,6 @@ import {
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { Text } from "@earendil-works/pi-tui";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -115,16 +114,9 @@ export function fmtTps(tokens: number, ms: number): string {
 	return tps >= 100 ? String(Math.round(tps)) : tps.toFixed(1);
 }
 
-/** Include a completed response whose session row still waits for turn_end. */
+/** Include a completed response whose metric still waits for turn_end. */
 export function recordInFlight(agg: Aggregates, metric: Metric | undefined): void {
 	if (metric) record(agg, metric);
-}
-
-/** One line for a persisted metric entry, or undefined when there is nothing to show. */
-export function entryMetricLine(data: unknown): string | undefined {
-	// Session files are user-editable, so validate unknown data before formatting.
-	if (!isUsableMetric(data)) return undefined;
-	return `⏱ ${fmtSeconds(data.firstTextMs ?? data.ttftMs)} · ${fmtTps(data.outputTokens, data.rateMs)} tok/s (${data.rateBasis})`;
 }
 
 /** Footer line for the session: averages, or undefined before the first measurement. */
@@ -215,7 +207,7 @@ export function aggregatesFromBranch(entries: readonly SessionEntry[]): Aggregat
 }
 
 export default function piTps(pi: ExtensionAPI) {
-	// On/off controls recording and the footer, not saved transcript evidence.
+	// On/off controls recording and the footer, not saved measurements.
 	let active = readGlobalState() ?? false;
 	let pending: PendingTiming | undefined;
 	// Pi finishes each assistant turn before starting the next one.
@@ -342,16 +334,6 @@ export default function piTps(pi: ExtensionAPI) {
 			ctx.ui.notify(`Request timing ${active ? "on" : "off"}.`, "info");
 		},
 	});
-
-	// Saved measurements remain visible independently of current recording state.
-	// Pi constructs these rows before session_start restores the branch state.
-	pi.registerEntryRenderer(METRIC_ENTRY, (entry, _opts, theme) => {
-		const line = entryMetricLine(entry.data);
-		return line === undefined ? undefined : new Text(theme.fg("dim", line));
-	});
-
-	// tps-reset entries are durable markers only; without a registered
-	// renderer, pi renders nothing for them in the transcript.
 
 	function restoreBranch(ctx: ExtensionContext): void {
 		const state = scanBranch(ctx.sessionManager.getBranch());
