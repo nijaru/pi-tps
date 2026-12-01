@@ -239,11 +239,14 @@ export default function piTps(pi: ExtensionAPI) {
 			delta.type === "toolcall_start" ||
 			((delta.type === "toolcall_delta" || delta.type === "thinking_delta" || delta.type === "text_delta") && delta.delta.length > 0)
 		);
-		const firstOutput = output && pending.firstDeltaMs === undefined;
-		if (output && !firstOutput) pending.sawMoreOutput = true;
-		if (!firstText && !firstOutput) return;
+		if (!firstText && !output) return;
 		const now = performance.now();
-		if (firstOutput) pending.firstDeltaMs = now;
+		if (output) {
+			if (pending.firstDeltaMs === undefined) pending.firstDeltaMs = now;
+			// Multiple normalized events can arrive together. They do not
+			// establish a generation interval unless time actually elapsed.
+			else if (now > pending.firstDeltaMs) pending.sawMoreOutput = true;
+		}
 		if (firstText) pending.firstTextMs = now;
 	});
 

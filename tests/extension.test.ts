@@ -163,6 +163,22 @@ test.each([
 	expect(f.statuses.at(-1)).toBe(`· ⏱ ${line}`);
 });
 
+test("coincident output events do not establish a stream interval", async () => {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	tick(1000);
+	const message = { role: "assistant", timestamp: 1000, stopReason: "stop", usage: { output: 100 }, content: [{ type: "text", text: "answer" }] };
+	await f.emit("message_start", { message });
+	tick(1500);
+	for (const delta of ["ans", "wer"]) {
+		await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta } });
+	}
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries).toEqual([{ customType: METRIC_ENTRY, data: { version: 3, ttftMs: 500, firstTextMs: 500, rateMs: 500, outputTokens: 100, stopReason: "stop", rateBasis: "request" } }]);
+});
+
 test("measurements follow visible text, not turn endings", async () => {
 	const f = fixture(true);
 	const tick = clock();
