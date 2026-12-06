@@ -162,6 +162,24 @@ describe("aggregatesFromBranch", () => {
 		);
 		expect(agg).toEqual({ ...emptyAggregates(), totalTokens: 150, totalRateMs: 3000, rateBasis: "stream", ttftSumMs: 2000, ttftCount: 2 });
 	});
+	test("excludes old agy-bridge metrics across tool results without dropping other providers", () => {
+		const response = (api: string) => ({
+			type: "message",
+			message: assistantMessage({ api, model: "gemini-4-neon" }),
+		}) as SessionEntry;
+		const toolResult = { type: "message", message: { role: "toolResult" } } as SessionEntry;
+		const supported = metric({ outputTokens: 50, rateMs: 1000, firstTextMs: 1500 });
+		const entries = [
+			response("agy-bridge"),
+			toolResult,
+			...branch([METRIC_ENTRY, metric({ outputTokens: 85_831, rateMs: 6485, stopReason: "toolUse" })]),
+			response("google-generative-ai"),
+			...branch([METRIC_ENTRY, supported]),
+			response("agy-bridge"),
+			...branch([METRIC_ENTRY, metric({ outputTokens: 25_313, rateMs: 1156, rateBasis: "request" })]),
+		];
+		expect(aggregatesFromBranch(entries)).toEqual(aggregatesFromBranch(branch([METRIC_ENTRY, supported])));
+	});
 	test("ignores unusable metrics and other entry types", () => {
 		const agg = aggregatesFromBranch(
 			branch(

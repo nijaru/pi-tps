@@ -22,6 +22,12 @@ const COMPLETED_STOP_REASONS = new Set(["stop", "length", "toolUse"]);
 
 type RateBasis = "stream" | "request";
 
+function hasRequestScopedTiming(message: AssistantMessage): boolean {
+	// agy-bridge reports usage for a whole prompt (possibly several model
+	// calls and tool round trips), delivered across one or more Pi messages.
+	return message.api !== "agy-bridge";
+}
+
 export interface Metric {
 	version: 3;
 	/** First observed output latency (thinking/text only in previously saved rows). */
@@ -177,7 +183,13 @@ interface BranchState {
 function scanBranch(entries: readonly SessionEntry[]): BranchState {
 	let active: boolean | undefined;
 	let agg = emptyAggregates();
+	let supportedTurn = true;
 	for (const entry of entries) {
+		// Old rows did not store the API. They're appended after the assistant
+		// and any tool results, before the next assistant message on the branch.
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			supportedTurn = hasRequestScopedTiming(entry.message);
+		}
 		if (entry.type !== "custom") continue;
 		switch (entry.customType) {
 			case STATE_ENTRY: {
@@ -189,7 +201,7 @@ function scanBranch(entries: readonly SessionEntry[]): BranchState {
 				agg = emptyAggregates();
 				break;
 			case METRIC_ENTRY:
-				record(agg, entry.data);
+				if (supportedTurn) record(agg, entry.data);
 				break;
 		}
 	}
@@ -254,7 +266,7 @@ export default function piTps(pi: ExtensionAPI) {
 		if (event.message.role !== "assistant") return;
 		const started = pending;
 		pending = undefined;
-		if (!started) return;
+		if (!started || !hasRequestScopedTiming(event.message)) return;
 
 		const metric = metricFromTiming(started, event.message, performance.now());
 		// Only completed responses with visible prose have meaningful

@@ -21,6 +21,8 @@ Previously saved metrics retain their original latency to the first thinking or 
 
 Responses with both prose and tool calls count toward the footer. Tool-only responses, tool execution, nested model calls, and failed or aborted responses do not.
 
+Antigravity bridge (`agy-bridge`) responses are excluded, including saved measurements. The bridge can report usage for an entire prompt across multiple model calls and tool round trips, while Pi sees individual messages. That usage cannot be matched to a per-request timing window.
+
 ## Usage
 
 ```text

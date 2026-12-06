@@ -179,6 +179,26 @@ test("coincident output events do not establish a stream interval", async () => 
 	expect(f.entries).toEqual([{ customType: METRIC_ENTRY, data: { version: 3, ttftMs: 500, firstTextMs: 500, rateMs: 500, outputTokens: 100, stopReason: "stop", rateBasis: "request" } }]);
 });
 
+test("agy-bridge usage does not produce a metric, even with visible output and a successful stop", async () => {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	tick(1000);
+	const message = {
+		role: "assistant", timestamp: 1000, api: "agy-bridge", provider: "antigravity",
+		stopReason: "stop", usage: { output: 25_313 },
+		content: [{ type: "text", text: "Individual quota reached." }],
+	};
+	await f.emit("message_start", { message });
+	tick(2146);
+	await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "Individual quota reached." } });
+	tick(2156);
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries).toEqual([]);
+	expect(f.statuses).toEqual([undefined]);
+});
+
 test("measurements follow visible text, not turn endings", async () => {
 	const f = fixture(true);
 	const tick = clock();
