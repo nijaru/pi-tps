@@ -163,6 +163,30 @@ test.each([
 	expect(f.statuses.at(-1)).toBe(`· ⏱ ${line}`);
 });
 
+test("a short delivery burst uses request time even when completion is delayed", async () => {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	tick(1000);
+	const message = { role: "assistant", timestamp: 1000, stopReason: "stop", usage: { output: 64, reasoning: 0 }, content: [{ type: "text", text: "answer" }] };
+	await f.emit("message_start", { message });
+	for (const time of [3934, 3940, 3967]) {
+		tick(time);
+		await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "an" } });
+	}
+	tick(4100);
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries[0]?.data).toMatchObject({ rateBasis: "request", rateMs: 3100 });
+	expect(f.statuses.at(-1)).toBe("· ⏱ 2.93s · 20.6 tok/s (request)");
+});
+
+test("restoring a saved delivery burst includes the wait before first output", async () => {
+	const f = fixture(true, { version: 3, ttftMs: 2934, firstTextMs: 2934, rateMs: 33.92, outputTokens: 64, stopReason: "stop", rateBasis: "stream" });
+	await f.emit("session_start", {});
+	expect(f.statuses.at(-1)).toBe("· ⏱ 2.93s · 21.6 tok/s (request)");
+});
+
 test("coincident output events do not establish a stream interval", async () => {
 	const f = fixture(true);
 	const tick = clock();

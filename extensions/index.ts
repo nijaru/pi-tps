@@ -20,6 +20,9 @@ const GLOBAL_STATE_PATH = join(getAgentDir(), "extensions", "pi-tps.json");
 /** Turn endings that completed the stream and are worth timing. */
 const COMPLETED_STOP_REASONS = new Set(["stop", "length", "toolUse"]);
 
+// Buffered output can be split into many Pi events in a single delivery burst.
+const MIN_STREAM_SPAN_MS = 100;
+
 type RateBasis = "stream" | "request";
 
 function hasRequestScopedTiming(message: AssistantMessage): boolean {
@@ -99,8 +102,12 @@ export function chooseRateBasis(sawMoreOutput: boolean, reasoningTokens: number)
 function record(agg: Aggregates, m: unknown): void {
 	if (!isUsableMetric(m)) return;
 	agg.totalTokens += m.outputTokens;
-	agg.totalRateMs += m.rateMs;
-	agg.rateBasis = agg.rateBasis === undefined || agg.rateBasis === m.rateBasis ? m.rateBasis : "mixed";
+	// Older rows only saved the first-output-to-end window. If even that
+	// window was a burst, reconstruct request time without rewriting history.
+	const burst = m.rateBasis === "stream" && m.rateMs < MIN_STREAM_SPAN_MS;
+	const basis = burst ? "request" : m.rateBasis;
+	agg.totalRateMs += burst ? m.ttftMs + m.rateMs : m.rateMs;
+	agg.rateBasis = agg.rateBasis === undefined || agg.rateBasis === basis ? basis : "mixed";
 	if (m.firstTextMs !== undefined) {
 		agg.textSumMs += m.firstTextMs;
 		agg.textCount += 1;
@@ -255,9 +262,8 @@ export default function piTps(pi: ExtensionAPI) {
 		const now = performance.now();
 		if (output) {
 			if (pending.firstDeltaMs === undefined) pending.firstDeltaMs = now;
-			// Multiple normalized events can arrive together. They do not
-			// establish a generation interval unless time actually elapsed.
-			else if (now > pending.firstDeltaMs) pending.sawMoreOutput = true;
+			// Require separated output, not just a delayed message_end.
+			else if (now - pending.firstDeltaMs >= MIN_STREAM_SPAN_MS) pending.sawMoreOutput = true;
 		}
 		if (firstText) pending.firstTextMs = now;
 	});
