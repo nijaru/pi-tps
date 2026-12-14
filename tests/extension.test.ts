@@ -120,6 +120,56 @@ test("hidden Responses reasoning uses visible-text latency and the full request 
 	expect(f.statuses.at(-1)).toBe("· ⏱ 0.50s · 100 tok/s (request)");
 });
 
+test("redacted thinking establishes first output when the provider reports no reasoning tokens", async () => {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	tick(1000);
+	const message = { role: "assistant", timestamp: 1000, api: "anthropic-messages", stopReason: "stop", usage: { output: 100, reasoning: 0 }, content: [{ type: "thinking", thinking: "[Reasoning redacted]", redacted: true }, { type: "text", text: "answer" }] };
+	await f.emit("message_start", { message });
+	tick(2500);
+	await f.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0, partial: message } });
+	tick(3500);
+	await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "answer" } });
+	tick(4000);
+	await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "!" } });
+	tick(5000);
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries).toEqual([{ customType: METRIC_ENTRY, data: { version: 3, ttftMs: 1500, firstTextMs: 2500, rateMs: 2500, outputTokens: 100, stopReason: "stop", rateBasis: "stream" } }]);
+});
+
+test("provider duration excludes slow earlier message_end handlers", async () => {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	tick(1000);
+	const message = { role: "assistant", timestamp: 1000, api: "anthropic-messages", stopReason: "stop", durationMs: 2000, usage: { output: 100, reasoning: 0 }, content: [{ type: "text", text: "answer" }] };
+	await f.emit("message_start", { message });
+	tick(2000);
+	await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "an" } });
+	tick(2100);
+	await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "swer" } });
+	tick(4000); // earlier asynchronous message_end handler delayed dispatch
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries[0]?.data).toMatchObject({ rateBasis: "stream", rateMs: 1000 });
+});
+
+test("visible text delivered only as a completed block is measured at request time", async () => {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	tick(1000);
+	const message = { role: "assistant", timestamp: 1000, api: "openai-responses", stopReason: "stop", usage: { output: 25, reasoning: 0 }, content: [{ type: "text", text: "complete" }] };
+	await f.emit("message_start", { message });
+	tick(3000);
+	await f.emit("message_update", { assistantMessageEvent: { type: "text_end", content: "complete", contentIndex: 0, partial: message } });
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries[0]?.data).toMatchObject({ ttftMs: 2000, firstTextMs: 2000, rateBasis: "request", rateMs: 2000 });
+});
+
 test("a non-Responses thinking delta does not establish that all reasoning was streamed", async () => {
 	const f = fixture(true);
 	const tick = clock();

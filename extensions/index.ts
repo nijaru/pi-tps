@@ -15,7 +15,7 @@ export const METRIC_ENTRY = "tps-metric";
 export const RESET_ENTRY = "tps-reset";
 export const STATUS_KEY = "tps";
 // Last-set on/off value shared across sessions, mirroring pi-fast-mode.
-const GLOBAL_STATE_PATH = join(getAgentDir(), "extensions", "pi-tps.json");
+const globalStatePath = () => join(getAgentDir(), "extensions", "pi-tps.json");
 
 /** Turn endings that completed the stream and are worth timing. */
 const COMPLETED_STOP_REASONS = new Set(["stop", "length", "toolUse"]);
@@ -168,7 +168,7 @@ export function metricFromTiming(pending: PendingTiming, message: AssistantMessa
 	};
 }
 
-export function readGlobalState(path = GLOBAL_STATE_PATH): boolean | undefined {
+export function readGlobalState(path = globalStatePath()): boolean | undefined {
 	try {
 		const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
 		if (typeof parsed !== "object" || parsed === null) return undefined;
@@ -180,7 +180,7 @@ export function readGlobalState(path = GLOBAL_STATE_PATH): boolean | undefined {
 	}
 }
 
-export function writeGlobalState(active: boolean, path = GLOBAL_STATE_PATH): void {
+export function writeGlobalState(active: boolean, path = globalStatePath()): void {
 	const dir = dirname(path);
 	mkdirSync(dir, { recursive: true });
 	const tmp = mkdtempSync(join(dir, ".pi-tps-"));
@@ -265,9 +265,18 @@ export default function piTps(pi: ExtensionAPI) {
 	pi.on("message_update", (event) => {
 		if (!pending) return;
 		const delta = event.assistantMessageEvent;
-		const firstText = pending.firstTextMs === undefined && delta.type === "text_delta" && /\S/.test(delta.delta);
+		let visibleText = false;
+		if (delta.type === "text_delta") visibleText = /\S/.test(delta.delta);
+		else if (delta.type === "text_end") visibleText = /\S/.test(delta.content);
+		else if (delta.type === "text_start") {
+			const block = delta.partial.content[delta.contentIndex];
+			visibleText = block?.type === "text" && /\S/.test(block.text);
+		}
+		const firstText = pending.firstTextMs === undefined && visibleText;
 		const output = !pending.sawMoreOutput && (
-			delta.type === "toolcall_start" ||
+			delta.type === "text_start" || delta.type === "text_end" ||
+			delta.type === "thinking_start" || delta.type === "thinking_end" ||
+			delta.type === "toolcall_start" || delta.type === "toolcall_end" ||
 			((delta.type === "toolcall_delta" || delta.type === "thinking_delta" || delta.type === "text_delta") && delta.delta.length > 0)
 		);
 		if (!firstText && !output) return;
@@ -286,11 +295,16 @@ export default function piTps(pi: ExtensionAPI) {
 		pending = undefined;
 		if (!started || !hasRequestScopedTiming(event.message)) return;
 
-		const metric = metricFromTiming(started, event.message, performance.now());
+		// Use the provider stream's monotonic duration so earlier message_end
+		// handlers cannot add their dispatch time to throughput.
+		const endMs = event.message.durationMs === undefined
+			? performance.now()
+			: started.requestStartMs + event.message.durationMs;
+		const metric = metricFromTiming(started, event.message, endMs);
 		// Only completed responses with visible prose have meaningful
 		// latency/throughput. Tool-only, failed, aborted, and empty streams must
-		// not create rows or contaminate the session averages. Require an observed
-		// text delta so new metrics never masquerade as legacy first-token data.
+		// not create rows or contaminate the session averages. Require observed
+		// visible text so new metrics never masquerade as legacy first-token data.
 		// Text accompanying tool calls is still user-visible and worth timing.
 		if (metric.firstTextMs === undefined || !isUsableMetric(metric) || !hasVisibleText(event.message)) return;
 
@@ -356,7 +370,7 @@ export default function piTps(pi: ExtensionAPI) {
 				writeGlobalState(active);
 			} catch {
 				active = previous;
-				ctx.ui.notify(`Request timing unchanged: could not save ${GLOBAL_STATE_PATH}. Check its file permissions.`, "error");
+				ctx.ui.notify(`Request timing unchanged: could not save ${globalStatePath()}. Check its file permissions.`, "error");
 				return;
 			}
 			pi.appendEntry(STATE_ENTRY, { active });

@@ -232,6 +232,20 @@ describe("global state", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+	test("global state resolves the agent directory on each call", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-tps-"));
+		const previous = process.env.PI_CODING_AGENT_DIR;
+		try {
+			process.env.PI_CODING_AGENT_DIR = dir;
+			writeGlobalState(true);
+			expect(readGlobalState()).toBe(true);
+			expect(readGlobalState(join(dir, "extensions", "pi-tps.json"))).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previous;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 	test("writeGlobalState creates missing parent directories", () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-tps-"));
 		try {
