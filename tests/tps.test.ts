@@ -275,6 +275,20 @@ describe("metricFromTiming", () => {
 		expect(m.rateBasis).toBe("request");
 		expect(m.rateMs).toBeCloseTo(500.01);
 	});
+	test("uses request time when an otherwise long stream window implies an implausible rate", () => {
+		const m = metricFromTiming(
+			timing(),
+			assistantMessage({ usage: { output: 192, reasoning: 0 } as AssistantMessage["usage"] }),
+			2500,
+		);
+		expect(m.rateBasis).toBe("stream");
+		const batched = metricFromTiming(
+			timing(),
+			assistantMessage({ usage: { output: 1000, reasoning: 0 } as AssistantMessage["usage"] }),
+			2500,
+		);
+		expect(batched).toMatchObject({ rateBasis: "request", rateMs: 1500 });
+	});
 	test("uses the full request window when reasoning is hidden", () => {
 		const m = metricFromTiming(
 			timing(),

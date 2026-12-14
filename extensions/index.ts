@@ -22,6 +22,12 @@ const COMPLETED_STOP_REASONS = new Set(["stop", "length", "toolUse"]);
 
 // Buffered output can be split into many Pi events in a single delivery burst.
 const MIN_STREAM_SPAN_MS = 100;
+// Stream windows above this ceiling almost always measure batched delivery.
+const MAX_STREAM_TPS = 500;
+
+function hasStreamInterval(rateMs: number, outputTokens: number): boolean {
+	return rateMs >= MIN_STREAM_SPAN_MS && outputTokens * 1000 <= rateMs * MAX_STREAM_TPS;
+}
 
 type RateBasis = "stream" | "request";
 
@@ -104,7 +110,7 @@ function record(agg: Aggregates, m: unknown): void {
 	agg.totalTokens += m.outputTokens;
 	// Older rows only saved the first-output-to-end window. If even that
 	// window was a burst, reconstruct request time without rewriting history.
-	const burst = m.rateBasis === "stream" && m.rateMs < MIN_STREAM_SPAN_MS;
+	const burst = m.rateBasis === "stream" && !hasStreamInterval(m.rateMs, m.outputTokens);
 	const basis = burst ? "request" : m.rateBasis;
 	agg.totalRateMs += burst ? m.ttftMs + m.rateMs : m.rateMs;
 	agg.rateBasis = agg.rateBasis === undefined || agg.rateBasis === basis ? basis : "mixed";
@@ -143,14 +149,20 @@ export function summaryLine(agg: Aggregates): string | undefined {
 /** Turn captured timing plus the finished message into a persistable metric. */
 export function metricFromTiming(pending: PendingTiming, message: AssistantMessage, endMs: number): Metric {
 	const { firstDeltaMs, firstTextMs } = pending;
-	const rateBasis = chooseRateBasis(pending.sawMoreOutput, message.usage?.reasoning ?? 0);
+	let rateBasis = chooseRateBasis(pending.sawMoreOutput, message.usage?.reasoning ?? 0);
+	// pi-ai defines reasoning as a subset of output, not an additional count.
+	const outputTokens = message.usage?.output ?? 0;
+	let rateMs = firstDeltaMs === undefined ? 0 : endMs - (rateBasis === "request" ? pending.requestStartMs : firstDeltaMs);
+	if (rateBasis === "stream" && firstDeltaMs !== undefined && !hasStreamInterval(rateMs, outputTokens)) {
+		rateBasis = "request";
+		rateMs = endMs - pending.requestStartMs;
+	}
 	return {
 		version: 3,
 		ttftMs: firstDeltaMs === undefined ? undefined : firstDeltaMs - pending.requestStartMs,
 		firstTextMs: firstTextMs === undefined ? undefined : firstTextMs - pending.requestStartMs,
-		rateMs: firstDeltaMs === undefined ? 0 : endMs - (rateBasis === "request" ? pending.requestStartMs : firstDeltaMs),
-		// pi-ai defines reasoning as a subset of output, not an additional count.
-		outputTokens: message.usage?.output ?? 0,
+		rateMs,
+		outputTokens,
 		stopReason: message.stopReason ?? "unknown",
 		rateBasis,
 	};

@@ -139,13 +139,13 @@ test("a non-Responses thinking delta does not establish that all reasoning was s
 
 test.each([
 	{ reasoning: 900, rateBasis: "request", rateMs: 1000, tps: "1000" },
-	{ reasoning: undefined, rateBasis: "stream", rateMs: 800, tps: "1250" },
-])("tiny thinking and blank text leave visible-text latency unchanged ($rateBasis)", async ({ reasoning, rateBasis, rateMs, tps }) => {
+	{ reasoning: undefined, output: 400, rateBasis: "stream", rateMs: 800, tps: "500" },
+])("tiny thinking and blank text leave visible-text latency unchanged ($rateBasis)", async ({ reasoning, output = 1000, rateBasis, rateMs, tps }) => {
 	const f = fixture(true);
 	const tick = clock();
 	await f.emit("session_start", {});
 	tick(1000);
-	const message = { role: "assistant", timestamp: 1000, api: "openai-completions", stopReason: "stop", usage: { output: 1000, reasoning }, content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text: "answer!" }] };
+	const message = { role: "assistant", timestamp: 1000, api: "openai-completions", stopReason: "stop", usage: { output, reasoning }, content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text: "answer!" }] };
 	await f.emit("message_start", { message });
 	for (const [time, type, delta] of [[1100, "text_delta", ""], [1200, "thinking_delta", "hmm"], [1300, "text_delta", "\n"], [1800, "text_delta", "answer"], [1900, "text_delta", "!"]] as const) {
 		tick(time);
@@ -154,7 +154,7 @@ test.each([
 	tick(2000);
 	await f.emit("message_end", { message });
 	await f.emit("turn_end", { message });
-	expect(f.entries).toEqual([{ customType: METRIC_ENTRY, data: { version: 3, ttftMs: 200, firstTextMs: 800, rateMs, outputTokens: 1000, stopReason: "stop", rateBasis } }]);
+	expect(f.entries).toEqual([{ customType: METRIC_ENTRY, data: { version: 3, ttftMs: 200, firstTextMs: 800, rateMs, outputTokens: output, stopReason: "stop", rateBasis } }]);
 	const saved = JSON.parse(JSON.stringify(f.entries[0]!.data));
 	const line = `0.80s · ${tps} tok/s (${rateBasis})`;
 	const resumed = fixture(true, saved);
@@ -185,6 +185,22 @@ test("restoring a saved delivery burst includes the wait before first output", a
 	const f = fixture(true, { version: 3, ttftMs: 2934, firstTextMs: 2934, rateMs: 33.92, outputTokens: 64, stopReason: "stop", rateBasis: "stream" });
 	await f.emit("session_start", {});
 	expect(f.statuses.at(-1)).toBe("· ⏱ 2.93s · 21.6 tok/s (request)");
+});
+
+test("output spanning just over 100 ms still uses request time when the implied rate is implausible", async () => {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	tick(1000);
+	const message = { role: "assistant", timestamp: 1000, stopReason: "stop", usage: { output: 192, reasoning: 0 }, content: [{ type: "text", text: "answer" }] };
+	await f.emit("message_start", { message });
+	for (const time of [3086, 3100, 3286]) {
+		tick(time);
+		await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "answer" } });
+	}
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries[0]?.data).toMatchObject({ rateBasis: "request", rateMs: 2286 });
 });
 
 test("coincident output events do not establish a stream interval", async () => {
