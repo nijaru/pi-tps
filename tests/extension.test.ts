@@ -156,6 +156,75 @@ test("provider duration excludes slow earlier message_end handlers", async () =>
 	expect(f.entries[0]?.data).toMatchObject({ rateBasis: "stream", rateMs: 1000 });
 });
 
+// Pi can dispatch queued events after their shared partial has already advanced.
+async function replay(content: object[], updates: [number, object][]) {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	tick(1000);
+	const message = { role: "assistant", timestamp: 1000, stopReason: "stop", usage: { output: 60 }, content };
+	await f.emit("message_start", { message: { ...message, content: [] } });
+	for (const [time, update] of updates) {
+		tick(time);
+		await f.emit("message_update", { message, assistantMessageEvent: { partial: message, ...update } });
+	}
+	tick(3000);
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries).toHaveLength(1);
+	return f;
+}
+
+test("queued starts and delayed block echoes do not stretch a text burst into a stream", async () => {
+	const toolCall = { type: "toolCall", id: "t1", name: "lookup", arguments: {} };
+	const f = await replay([{ type: "thinking", thinking: "" }, { type: "text", text: "answer" }, toolCall], [
+		[1100, { type: "thinking_start", contentIndex: 0 }],
+		[1300, { type: "thinking_end", contentIndex: 0, content: "" }],
+		[1400, { type: "text_start", contentIndex: 1 }],
+		[2000, { type: "text_delta", contentIndex: 1, delta: "an" }],
+		[2010, { type: "text_delta", contentIndex: 1, delta: "swer" }],
+		[2300, { type: "text_end", contentIndex: 1, content: "answer" }],
+		[2400, { type: "toolcall_start", contentIndex: 2 }],
+		[2600, { type: "toolcall_end", contentIndex: 2, toolCall }],
+		[2800, { type: "text_end", contentIndex: 1, content: "answer" }],
+	]);
+	expect(f.entries[0]?.data).toMatchObject({ ttftMs: 1000, firstTextMs: 1000, rateBasis: "request", rateMs: 2000 });
+	expect(f.statuses.at(-1)).toBe("· ⏱ 1.00s · 30.0 tok/s (request)");
+});
+
+test("repeated end-only text and echoed thinking do not count twice", async () => {
+	const f = await replay([{ type: "thinking", thinking: "hmm" }, { type: "text", text: "ok" }], [
+		[1100, { type: "thinking_start", contentIndex: 0 }],
+		[1500, { type: "thinking_delta", contentIndex: 0, delta: "hmm" }],
+		[1510, { type: "text_end", contentIndex: 1, content: "ok" }],
+		[2000, { type: "thinking_end", contentIndex: 0, content: "hmm" }],
+		[2500, { type: "text_end", contentIndex: 1, content: "ok" }],
+	]);
+	expect(f.entries[0]?.data).toMatchObject({ ttftMs: 500, firstTextMs: 510, rateBasis: "request", rateMs: 2000 });
+});
+
+test("a later text_end can supply the first visible content after blank output", async () => {
+	const f = await replay([{ type: "text", text: "\nok" }], [
+		[1100, { type: "text_start", contentIndex: 0 }],
+		[1500, { type: "text_end", contentIndex: 0, content: "\n" }],
+		[2000, { type: "text_end", contentIndex: 0, content: "\nok" }],
+	]);
+	expect(f.entries[0]?.data).toMatchObject({ ttftMs: 500, firstTextMs: 1000, rateBasis: "stream", rateMs: 1500 });
+});
+
+test.each([
+	{ index: 0, content: "ok!" },
+	{ index: 0, content: "OK" },
+	{ index: 1, content: "ok" },
+])("completed text can deliver new content ($index, $content)", async ({ index, content }) => {
+	const blocks = index ? ["ok", content] : [content];
+	const f = await replay(blocks.map(text => ({ type: "text", text })), [
+		[1500, { type: "text_delta", contentIndex: 0, delta: "ok" }],
+		[2000, { type: "text_end", contentIndex: index, content }],
+	]);
+	expect(f.entries[0]?.data).toMatchObject({ ttftMs: 500, firstTextMs: 500, rateBasis: "stream", rateMs: 1500 });
+});
+
 test("visible text delivered only as a completed block is measured at request time", async () => {
 	const f = fixture(true);
 	const tick = clock();
@@ -297,7 +366,7 @@ test("measurements follow visible text, not turn endings", async () => {
 	const toolTurn = { role: "assistant", timestamp: 1000, api: "anthropic-messages", stopReason: "toolUse", usage: { output: 100, reasoning: 0 }, content: [{ type: "text", text: "running it" }, { type: "toolCall", toolName: "codemode" }] };
 	await f.emit("message_start", { message: toolTurn });
 	tick(1100);
-	await f.emit("message_update", { assistantMessageEvent: { type: "toolcall_start" } });
+	await f.emit("message_update", { assistantMessageEvent: { type: "toolcall_delta", contentIndex: 1, delta: "{}" } });
 	tick(1200);
 	await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "running it" } });
 	tick(1500);

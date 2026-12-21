@@ -6,7 +6,7 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -41,7 +41,7 @@ export interface Metric {
 	version: 3;
 	/** First observed output latency (thinking/text only in previously saved rows). */
 	ttftMs: number | undefined;
-	/** First non-blank text delta latency. Absent from legacy saved metrics. */
+	/** First non-blank text latency. Absent from legacy saved metrics. */
 	firstTextMs?: number;
 	rateMs: number;
 	outputTokens: number;
@@ -237,10 +237,42 @@ export function aggregatesFromBranch(entries: readonly SessionEntry[]): Aggregat
 	return scanBranch(entries).agg;
 }
 
+/** Block ends carry cumulative content, not necessarily another chunk. */
+function newOutput(event: AssistantMessageEvent, blocks: Map<number, string>): "visible" | "other" | undefined {
+	switch (event.type) {
+		case "toolcall_delta":
+			return event.delta ? "other" : undefined;
+		case "text_delta":
+		case "thinking_delta": {
+			if (!event.delta) return;
+			const index = event.contentIndex;
+			blocks.set(index, (blocks.get(index) ?? "") + event.delta);
+			return event.type === "text_delta" && /\S/.test(event.delta) ? "visible" : "other";
+		}
+		case "thinking_start": {
+			// partial is live and may already contain later deltas. Only redacted
+			// thinking is delivered complete at start by pi-ai.
+			const block = event.partial.content[event.contentIndex];
+			if (block?.type !== "thinking" || !block.redacted || blocks.has(event.contentIndex)) return;
+			blocks.set(event.contentIndex, block.thinking);
+			return "other";
+		}
+		case "text_end":
+		case "thinking_end": {
+			const previous = blocks.get(event.contentIndex) ?? "";
+			if (previous.startsWith(event.content)) return;
+			blocks.set(event.contentIndex, event.content);
+			return event.type === "text_end" && /\S/.test(event.content) ? "visible" : "other";
+		}
+		default:
+			return;
+	}
+}
+
 export default function piTps(pi: ExtensionAPI) {
 	// On/off controls recording and the footer, not saved measurements.
 	let active = readGlobalState() ?? false;
-	let pending: PendingTiming | undefined;
+	let pending: (PendingTiming & { blocks: Map<number, string> }) | undefined;
 	// Pi finishes each assistant turn before starting the next one.
 	let completed: Metric | undefined;
 	let agg = emptyAggregates();
@@ -259,34 +291,19 @@ export default function piTps(pi: ExtensionAPI) {
 			firstDeltaMs: undefined,
 			firstTextMs: undefined,
 			sawMoreOutput: false,
+			blocks: new Map(),
 		};
 	});
 
 	pi.on("message_update", (event) => {
-		if (!pending) return;
-		const delta = event.assistantMessageEvent;
-		let visibleText = false;
-		if (delta.type === "text_delta") visibleText = /\S/.test(delta.delta);
-		else if (delta.type === "text_end") visibleText = /\S/.test(delta.content);
-		else if (delta.type === "text_start") {
-			const block = delta.partial.content[delta.contentIndex];
-			visibleText = block?.type === "text" && /\S/.test(block.text);
-		}
-		const firstText = pending.firstTextMs === undefined && visibleText;
-		const output = !pending.sawMoreOutput && (
-			delta.type === "text_start" || delta.type === "text_end" ||
-			delta.type === "thinking_start" || delta.type === "thinking_end" ||
-			delta.type === "toolcall_start" || delta.type === "toolcall_end" ||
-			((delta.type === "toolcall_delta" || delta.type === "thinking_delta" || delta.type === "text_delta") && delta.delta.length > 0)
-		);
-		if (!firstText && !output) return;
+		if (!pending || (pending.sawMoreOutput && pending.firstTextMs !== undefined)) return;
+		const output = newOutput(event.assistantMessageEvent, pending.blocks);
+		if (!output) return;
 		const now = performance.now();
-		if (output) {
-			if (pending.firstDeltaMs === undefined) pending.firstDeltaMs = now;
-			// Require separated output, not just a delayed message_end.
-			else if (now - pending.firstDeltaMs >= MIN_STREAM_SPAN_MS) pending.sawMoreOutput = true;
-		}
-		if (firstText) pending.firstTextMs = now;
+		if (pending.firstDeltaMs === undefined) pending.firstDeltaMs = now;
+		// Require separated output, not just a delayed message_end.
+		else if (now - pending.firstDeltaMs >= MIN_STREAM_SPAN_MS) pending.sawMoreOutput = true;
+		if (output === "visible") pending.firstTextMs ??= now;
 	});
 
 	pi.on("message_end", (event, ctx) => {
