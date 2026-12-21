@@ -144,7 +144,7 @@ export function summaryLine(agg: Aggregates): string | undefined {
 	if (agg.textCount === 0 && agg.ttftCount === 0) return undefined;
 	// Prefer visible-text timing without blending it with legacy first-token data.
 	const latency = agg.textCount > 0 ? agg.textSumMs / agg.textCount : agg.ttftSumMs / agg.ttftCount;
-	return `⏱ ${fmtSeconds(latency)} · ${fmtTps(agg.totalTokens, agg.totalRateMs)} tok/s`;
+	return `${fmtSeconds(latency)} · ${fmtTps(agg.totalTokens, agg.totalRateMs)} tok/s`;
 }
 
 /** Turn captured timing plus the finished message into a persistable metric. */

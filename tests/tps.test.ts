@@ -347,7 +347,7 @@ describe("summaryLine", () => {
 	});
 	test("shows averages once measurements exist", () => {
 		expect(summaryLine(aggregatesFromBranch(branch([METRIC_ENTRY, metric({ ttftMs: 8820 })])))).toBe(
-			"⏱ 8.82s · 27.2 tok/s",
+			"8.82s · 27.2 tok/s",
 		);
 	});
 	test("prefers visible-text latency without blending legacy timing into the footer", () => {
@@ -359,7 +359,7 @@ describe("summaryLine", () => {
 		recordInFlight(agg, later);
 		expect(agg).toEqual(aggregatesFromBranch(branch([METRIC_ENTRY, saved], [METRIC_ENTRY, fresh], [METRIC_ENTRY, later])));
 		expect(agg.rateBasis).toBe("mixed");
-		expect(summaryLine(agg)).toBe("⏱ 3.00s · 33.3 tok/s");
+		expect(summaryLine(agg)).toBe("3.00s · 33.3 tok/s");
 	});
 });
 

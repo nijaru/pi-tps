@@ -93,7 +93,7 @@ test("saved metrics restore the footer without registering transcript rows", asy
 	const active = fixture(true, saved);
 	await active.emit("session_start", {});
 	expect(active.renderers).toEqual([]);
-	expect(active.statuses.at(-1)).toBe("· ⏱ 0.50s · 100 tok/s");
+	expect(active.statuses.at(-1)).toBe("· 0.50s · 100 tok/s");
 	const inactive = fixture(false, saved);
 	await inactive.emit("session_start", {});
 	expect(inactive.statuses.at(-1)).toBeUndefined();
@@ -118,7 +118,7 @@ test("hidden Responses reasoning uses visible-text latency and the full request 
 	// Both latencies start at the message timestamp, not a warming request.
 	// Reasoning is a subset of output; no thinking delta is needed to count it.
 	expect(f.entries).toEqual([{ customType: METRIC_ENTRY, data: { version: 3, ttftMs: 500, firstTextMs: 500, rateMs: 1000, outputTokens: 100, stopReason: "stop", rateBasis: "request" } }]);
-	expect(f.statuses.at(-1)).toBe("· ⏱ 0.50s · 100 tok/s");
+	expect(f.statuses.at(-1)).toBe("· 0.50s · 100 tok/s");
 });
 
 test("redacted thinking establishes first output when the provider reports no reasoning tokens", async () => {
@@ -191,7 +191,7 @@ test("queued starts and delayed block echoes do not stretch a text burst into a 
 		[2800, { type: "text_end", contentIndex: 1, content: "answer" }],
 	]);
 	expect(f.entries[0]?.data).toMatchObject({ ttftMs: 1000, firstTextMs: 1000, rateBasis: "request", rateMs: 2000 });
-	expect(f.statuses.at(-1)).toBe("· ⏱ 1.00s · 30.0 tok/s");
+	expect(f.statuses.at(-1)).toBe("· 1.00s · 30.0 tok/s");
 });
 
 const lookup = { type: "toolCall", id: "call_1|fc_1", name: "lookup", arguments: { query: "pi" } };
@@ -313,8 +313,8 @@ test.each([
 	const line = `0.80s · ${tps} tok/s`;
 	const resumed = fixture(true, saved);
 	await resumed.emit("session_start", {});
-	expect(resumed.statuses.at(-1)).toBe(`· ⏱ ${line}`);
-	expect(f.statuses.at(-1)).toBe(`· ⏱ ${line}`);
+	expect(resumed.statuses.at(-1)).toBe(`· ${line}`);
+	expect(f.statuses.at(-1)).toBe(`· ${line}`);
 	await resumed.emit("tps", "status");
 	expect(resumed.notices).toEqual([`Request timing on. Throughput window: ${rateBasis}.`]);
 });
@@ -334,13 +334,13 @@ test("a short delivery burst uses request time even when completion is delayed",
 	await f.emit("message_end", { message });
 	await f.emit("turn_end", { message });
 	expect(f.entries[0]?.data).toMatchObject({ rateBasis: "request", rateMs: 3100 });
-	expect(f.statuses.at(-1)).toBe("· ⏱ 2.93s · 20.6 tok/s");
+	expect(f.statuses.at(-1)).toBe("· 2.93s · 20.6 tok/s");
 });
 
 test("restoring a saved delivery burst includes the wait before first output", async () => {
 	const f = fixture(true, { version: 3, ttftMs: 2934, firstTextMs: 2934, rateMs: 33.92, outputTokens: 64, stopReason: "stop", rateBasis: "stream" });
 	await f.emit("session_start", {});
-	expect(f.statuses.at(-1)).toBe("· ⏱ 2.93s · 21.6 tok/s");
+	expect(f.statuses.at(-1)).toBe("· 2.93s · 21.6 tok/s");
 });
 
 test("output spanning just over 100 ms still uses request time when the implied rate is implausible", async () => {

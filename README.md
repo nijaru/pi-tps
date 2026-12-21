@@ -3,7 +3,7 @@
 Pi’s footer shows how long you wait for the first visible text and how many output tokens the model produces per second. Both figures summarize the active session branch:
 
 ```text
-⏱ 8.82s · 27.2 tok/s
+8.82s · 27.2 tok/s
 ```
 
 ## Install
