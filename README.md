@@ -3,7 +3,7 @@
 Pi’s footer shows how long you wait for the first visible text and how many output tokens the model produces per second. Both figures summarize the active session branch:
 
 ```text
-⏱ 8.82s · 27.2 tok/s (stream)
+⏱ 8.82s · 27.2 tok/s
 ```
 
 ## Install
@@ -18,7 +18,7 @@ pi install npm:@nijaru/pi-tps
 /tps          Toggle timing on or off
 /tps on       Enable timing
 /tps off      Disable timing
-/tps status   Show timing status
+/tps status   Show timing status and throughput window
 /tps reset    Clear session averages
 ```
 
@@ -33,7 +33,7 @@ Turning timing off discards any unfinished measurement and clears the footer. Sa
 
 These throughput windows measure different things; neither is a visible-text-only generation rate.
 
-The footer shows mean visible-text latency and pooled throughput (total output tokens divided by total measured time) for the active branch since the last reset. Provider-reported stream duration anchors completion, so slow extension event handlers do not skew throughput. A `mixed` footer combines both timing windows; don’t use it to compare raw generation speeds.
+The footer shows mean visible-text latency and pooled throughput (total output tokens divided by total measured time) for the active branch since the last reset. Provider-reported stream duration anchors completion, so slow extension event handlers do not skew throughput. A `mixed` rate combines both timing windows; don’t use it to compare raw generation speeds.
 
 Previously saved metrics retain their original latency to the first thinking or text delta. The footer uses that older latency only until visible-text measurements exist; it never blends the two definitions. Throughput includes both old and new metrics.
 

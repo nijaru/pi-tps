@@ -144,7 +144,7 @@ export function summaryLine(agg: Aggregates): string | undefined {
 	if (agg.textCount === 0 && agg.ttftCount === 0) return undefined;
 	// Prefer visible-text timing without blending it with legacy first-token data.
 	const latency = agg.textCount > 0 ? agg.textSumMs / agg.textCount : agg.ttftSumMs / agg.ttftCount;
-	return `⏱ ${fmtSeconds(latency)} · ${fmtTps(agg.totalTokens, agg.totalRateMs)} tok/s (${agg.rateBasis})`;
+	return `⏱ ${fmtSeconds(latency)} · ${fmtTps(agg.totalTokens, agg.totalRateMs)} tok/s`;
 }
 
 /** Turn captured timing plus the finished message into a persistable metric. */
@@ -393,7 +393,8 @@ export default function piTps(pi: ExtensionAPI) {
 				case "status":
 					// Read-only: report without appending a redundant state entry
 					// or rewriting the global value.
-					ctx.ui.notify(`Request timing ${active ? "on" : "off"}.`, "info");
+					const detail = agg.rateBasis ? ` Throughput window: ${agg.rateBasis}.` : "";
+					ctx.ui.notify(`Request timing ${active ? "on" : "off"}.${detail}`, "info");
 					return;
 				default:
 					ctx.ui.notify("Usage: /tps [on|off|status|reset]", "error");
