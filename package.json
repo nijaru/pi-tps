@@ -1,6 +1,6 @@
 {
   "name": "@nijaru/pi-tps",
-  "version": "0.0.11",
+  "version": "0.0.12",
   "type": "module",
   "description": "Per-request TTFT and tokens-per-second for pi, with session averages in the footer.",
   "keywords": [
