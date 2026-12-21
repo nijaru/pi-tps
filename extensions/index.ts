@@ -9,6 +9,7 @@ import {
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 export const STATE_ENTRY = "tps-state";
 export const METRIC_ENTRY = "tps-metric";
@@ -240,8 +241,23 @@ export function aggregatesFromBranch(entries: readonly SessionEntry[]): Aggregat
 /** Block ends carry cumulative content, not necessarily another chunk. */
 function newOutput(event: AssistantMessageEvent, blocks: Map<number, string>): "visible" | "other" | undefined {
 	switch (event.type) {
+		case "toolcall_end": {
+			// Responses can deliver arguments without deltas. The start's live
+			// partial may already show them, so only trust the completed call.
+			const args = event.toolCall.arguments;
+			if (!Object.keys(args).length) return;
+			const previous = blocks.get(event.contentIndex);
+			if (previous) {
+				try {
+					if (isDeepStrictEqual(JSON.parse(previous), args)) return;
+				} catch {
+					// The completed call can supply the rest of an incomplete JSON stream.
+				}
+			}
+			blocks.set(event.contentIndex, JSON.stringify(args));
+			return "other";
+		}
 		case "toolcall_delta":
-			return event.delta ? "other" : undefined;
 		case "text_delta":
 		case "thinking_delta": {
 			if (!event.delta) return;

@@ -162,7 +162,8 @@ async function replay(content: object[], updates: [number, object][]) {
 	const tick = clock();
 	await f.emit("session_start", {});
 	tick(1000);
-	const message = { role: "assistant", timestamp: 1000, stopReason: "stop", usage: { output: 60 }, content };
+	const stopReason = content.some(block => "type" in block && block.type === "toolCall") ? "toolUse" : "stop";
+	const message = { role: "assistant", timestamp: 1000, api: "openai-responses", stopReason, usage: { output: 60 }, content };
 	await f.emit("message_start", { message: { ...message, content: [] } });
 	for (const [time, update] of updates) {
 		tick(time);
@@ -190,6 +191,39 @@ test("queued starts and delayed block echoes do not stretch a text burst into a 
 	]);
 	expect(f.entries[0]?.data).toMatchObject({ ttftMs: 1000, firstTextMs: 1000, rateBasis: "request", rateMs: 2000 });
 	expect(f.statuses.at(-1)).toBe("· ⏱ 1.00s · 30.0 tok/s (request)");
+});
+
+const lookup = { type: "toolCall", id: "call_1|fc_1", name: "lookup", arguments: { query: "pi" } };
+
+test("Responses can deliver a complete call after visible text without argument deltas", async () => {
+	const f = await replay([{ type: "text", text: "Checking." }, lookup], [
+		[1500, { type: "text_delta", contentIndex: 0, delta: "Checking." }],
+		[1510, { type: "text_end", contentIndex: 0, content: "Checking." }],
+		[1520, { type: "toolcall_start", contentIndex: 1 }],
+		[2300, { type: "toolcall_end", contentIndex: 1, toolCall: lookup }],
+	]);
+	expect(f.entries[0]?.data).toMatchObject({ stopReason: "toolUse", ttftMs: 500, firstTextMs: 500, rateBasis: "stream", rateMs: 1500 });
+});
+
+test("only completed arguments establish first output, not a queued start with a live partial", async () => {
+	const f = await replay([lookup, { type: "text", text: "Checking." }], [
+		[1100, { type: "toolcall_start", contentIndex: 0 }],
+		[1500, { type: "toolcall_end", contentIndex: 0, toolCall: lookup }],
+		[1510, { type: "text_delta", contentIndex: 1, delta: "Checking." }],
+		[2300, { type: "toolcall_end", contentIndex: 0, toolCall: lookup }],
+	]);
+	expect(f.entries[0]?.data).toMatchObject({ ttftMs: 500, firstTextMs: 510, rateBasis: "request", rateMs: 2000 });
+});
+
+test("completed arguments already streamed as JSON do not extend a burst", async () => {
+	const f = await replay([{ type: "text", text: "Checking." }, lookup], [
+		[1500, { type: "text_delta", contentIndex: 0, delta: "Checking." }],
+		[1510, { type: "toolcall_start", contentIndex: 1 }],
+		[1520, { type: "toolcall_delta", contentIndex: 1, delta: '{"query": ' }],
+		[1530, { type: "toolcall_delta", contentIndex: 1, delta: '"pi"}' }],
+		[2300, { type: "toolcall_end", contentIndex: 1, toolCall: lookup }],
+	]);
+	expect(f.entries[0]?.data).toMatchObject({ rateBasis: "request", rateMs: 2000 });
 });
 
 test("repeated end-only text and echoed thinking do not count twice", async () => {
