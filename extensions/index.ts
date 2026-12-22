@@ -417,6 +417,8 @@ export default function piTps(pi: ExtensionAPI) {
 	});
 
 	function restoreBranch(ctx: ExtensionContext): void {
+		// In-flight timing belongs to the previous branch, not the restored one.
+		pending = completed = undefined;
 		const state = scanBranch(ctx.sessionManager.getBranch());
 		// Sessions without recorded state seed from the global value so they
 		// start as /tps was last set; once recorded, the session entry wins.
@@ -430,6 +432,7 @@ export default function piTps(pi: ExtensionAPI) {
 	pi.on("session_tree", (_event, ctx) => restoreBranch(ctx));
 
 	pi.on("session_shutdown", (_event, ctx) => {
+		pending = completed = undefined;
 		ctx.ui.setStatus(STATUS_KEY, undefined);
 	});
 }

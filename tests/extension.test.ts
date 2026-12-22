@@ -99,6 +99,23 @@ test("saved metrics restore the footer without registering transcript rows", asy
 	expect(inactive.statuses.at(-1)).toBeUndefined();
 });
 
+test.each(["session_tree", "session_shutdown"])("%s discards unflushed timing", async event => {
+	const f = fixture(true);
+	const tick = clock();
+	await f.emit("session_start", {});
+	const message = { role: "assistant", timestamp: 1000, api: "openai-responses", stopReason: "stop", usage: { output: 100 }, content: [{ type: "text", text: "answer" }] };
+	tick(1100);
+	await f.emit("message_start", { message });
+	tick(1500);
+	await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "answer" } });
+	tick(2000);
+	await f.emit("message_end", { message });
+	expect(f.statuses.at(-1)).toContain("tok/s");
+	await f.emit(event, {});
+	await f.emit("agent_end", {});
+	expect(f.entries).toEqual([]);
+});
+
 test("hidden Responses reasoning uses visible-text latency and the full request despite warming activity", async () => {
 	const f = fixture(true);
 	const tick = clock();
