@@ -6,10 +6,9 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 
 export const STATE_ENTRY = "tps-state";
 export const METRIC_ENTRY = "tps-metric";
@@ -21,17 +20,6 @@ const globalStatePath = () => join(getAgentDir(), "extensions", "pi-tps.json");
 /** Turn endings that completed the stream and are worth timing. */
 const COMPLETED_STOP_REASONS = new Set(["stop", "length", "toolUse"]);
 
-// Buffered output can be split into many Pi events in a single delivery burst.
-const MIN_STREAM_SPAN_MS = 100;
-// Stream windows above this ceiling almost always measure batched delivery.
-const MAX_STREAM_TPS = 500;
-
-function hasStreamInterval(rateMs: number, outputTokens: number): boolean {
-	return rateMs >= MIN_STREAM_SPAN_MS && outputTokens * 1000 <= rateMs * MAX_STREAM_TPS;
-}
-
-type RateBasis = "stream" | "request";
-
 function hasRequestScopedTiming(message: AssistantMessage): boolean {
 	// agy-bridge reports usage for a whole prompt (possibly several model
 	// calls and tool round trips), delivered across one or more Pi messages.
@@ -39,89 +27,63 @@ function hasRequestScopedTiming(message: AssistantMessage): boolean {
 }
 
 export interface Metric {
-	version: 3;
-	/** First observed output latency (thinking/text only in previously saved rows). */
-	ttftMs: number | undefined;
-	/** First non-blank text latency. Absent from legacy saved metrics. */
-	firstTextMs?: number;
-	rateMs: number;
+	version: 4;
+	firstTextMs: number;
+	durationMs: number;
 	outputTokens: number;
-	stopReason: string;
-	rateBasis: RateBasis;
 }
 
-export interface Aggregates {
-	totalTokens: number;
-	totalRateMs: number;
-	rateBasis?: RateBasis | "mixed";
-	textSumMs: number;
-	textCount: number;
-	/** Legacy latency only; do not average first-token and first-text measurements together. */
-	ttftSumMs: number;
-	ttftCount: number;
-}
-
-/** In-flight request timing, captured between message_start and message_end. */
-export interface PendingTiming {
-	requestStartMs: number;
-	firstDeltaMs: number | undefined;
-	firstTextMs: number | undefined;
-	sawMoreOutput: boolean;
-}
-
-export const emptyAggregates = (): Aggregates => ({
+export const emptyAggregates = () => ({
 	totalTokens: 0,
-	totalRateMs: 0,
+	durationMs: 0,
 	textSumMs: 0,
 	textCount: 0,
-	ttftSumMs: 0,
-	ttftCount: 0,
+	legacySumMs: 0,
+	legacyCount: 0,
 });
+type Aggregates = ReturnType<typeof emptyAggregates>;
 
-export function isUsableMetric(data: unknown): data is Metric & { ttftMs: number } {
-	if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
-	const m = data as Partial<Metric>;
-	return (
-		m.version === 3 &&
-		typeof m.ttftMs === "number" && Number.isFinite(m.ttftMs) && m.ttftMs >= 0 &&
-		(m.firstTextMs === undefined || (
-			typeof m.firstTextMs === "number" && Number.isFinite(m.firstTextMs) && m.firstTextMs >= m.ttftMs
-		)) &&
-		typeof m.rateMs === "number" && Number.isFinite(m.rateMs) && m.rateMs > 0 &&
-		typeof m.outputTokens === "number" && Number.isFinite(m.outputTokens) && m.outputTokens > 0 &&
-		(m.rateBasis === "stream" || m.rateBasis === "request") &&
-		(typeof m.stopReason === "string" && COMPLETED_STOP_REASONS.has(m.stopReason))
-	);
+function nonnegative(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-/** Whether the finished message streamed prose the user can see. */
 export function hasVisibleText(message: AssistantMessage): boolean {
 	return message.content.some((part) => part.type === "text" && part.text.trim().length > 0);
 }
 
-export function chooseRateBasis(sawMoreOutput: boolean, reasoningTokens: number): RateBasis {
-	// A thinking delta can be a summary; Pi's normalized events don't establish
-	// that every reported reasoning token was streamed. A single output chunk
-	// also gives us no observable generation interval after its arrival.
-	return reasoningTokens > 0 || !sawMoreOutput ? "request" : "stream";
+/** Only legacy rows can have first-output latency instead of first visible text. */
+function readMetric(data: unknown) {
+	if (!data || typeof data !== "object") return;
+	const { version, firstTextMs, durationMs, outputTokens, ttftMs, rateMs, rateBasis, stopReason } =
+		data as Record<string, unknown>;
+	if (!nonnegative(outputTokens) || outputTokens === 0) return;
+	if (version === 4) {
+		if (!nonnegative(firstTextMs) || !nonnegative(durationMs) || durationMs === 0) return;
+		return { outputTokens, durationMs, latency: firstTextMs, legacy: false };
+	}
+	if (version !== 3 || !nonnegative(ttftMs) || !nonnegative(rateMs) || rateMs === 0) return;
+	if (rateBasis !== "stream" && rateBasis !== "request") return;
+	if (typeof stopReason !== "string" || !COMPLETED_STOP_REASONS.has(stopReason)) return;
+	if (firstTextMs !== undefined && (!nonnegative(firstTextMs) || firstTextMs < ttftMs)) return;
+	// A stream window omits the initial wait; a request already includes it.
+	const requestMs = rateBasis === "stream" ? ttftMs + rateMs : rateMs;
+	if (!Number.isFinite(requestMs)) return;
+	return { outputTokens, durationMs: requestMs, latency: firstTextMs ?? ttftMs, legacy: firstTextMs === undefined };
 }
 
-function record(agg: Aggregates, m: unknown): void {
-	if (!isUsableMetric(m)) return;
-	agg.totalTokens += m.outputTokens;
-	// Older rows only saved the first-output-to-end window. If even that
-	// window was a burst, reconstruct request time without rewriting history.
-	const burst = m.rateBasis === "stream" && !hasStreamInterval(m.rateMs, m.outputTokens);
-	const basis = burst ? "request" : m.rateBasis;
-	agg.totalRateMs += burst ? m.ttftMs + m.rateMs : m.rateMs;
-	agg.rateBasis = agg.rateBasis === undefined || agg.rateBasis === basis ? basis : "mixed";
-	if (m.firstTextMs !== undefined) {
-		agg.textSumMs += m.firstTextMs;
-		agg.textCount += 1;
+function record(agg: Aggregates, data: unknown): boolean {
+	const sample = readMetric(data);
+	if (!sample) return false;
+	agg.totalTokens += sample.outputTokens;
+	agg.durationMs += sample.durationMs;
+	if (sample.legacy) {
+		agg.legacySumMs += sample.latency;
+		agg.legacyCount++;
 	} else {
-		agg.ttftSumMs += m.ttftMs;
-		agg.ttftCount += 1;
+		agg.textSumMs += sample.latency;
+		agg.textCount++;
 	}
+	return true;
 }
 
 export function fmtSeconds(ms: number): string {
@@ -134,39 +96,12 @@ export function fmtTps(tokens: number, ms: number): string {
 	return tps >= 100 ? String(Math.round(tps)) : tps.toFixed(1);
 }
 
-/** Include a completed response whose metric still waits for turn_end. */
-export function recordInFlight(agg: Aggregates, metric: Metric | undefined): void {
-	if (metric) record(agg, metric);
-}
-
 /** Footer line for the session: averages, or undefined before the first measurement. */
 export function summaryLine(agg: Aggregates): string | undefined {
-	if (agg.textCount === 0 && agg.ttftCount === 0) return undefined;
+	if (agg.textCount === 0 && agg.legacyCount === 0) return undefined;
 	// Prefer visible-text timing without blending it with legacy first-token data.
-	const latency = agg.textCount > 0 ? agg.textSumMs / agg.textCount : agg.ttftSumMs / agg.ttftCount;
-	return `${fmtSeconds(latency)} · ${fmtTps(agg.totalTokens, agg.totalRateMs)} tok/s`;
-}
-
-/** Turn captured timing plus the finished message into a persistable metric. */
-export function metricFromTiming(pending: PendingTiming, message: AssistantMessage, endMs: number): Metric {
-	const { firstDeltaMs, firstTextMs } = pending;
-	let rateBasis = chooseRateBasis(pending.sawMoreOutput, message.usage?.reasoning ?? 0);
-	// pi-ai defines reasoning as a subset of output, not an additional count.
-	const outputTokens = message.usage?.output ?? 0;
-	let rateMs = firstDeltaMs === undefined ? 0 : endMs - (rateBasis === "request" ? pending.requestStartMs : firstDeltaMs);
-	if (rateBasis === "stream" && firstDeltaMs !== undefined && !hasStreamInterval(rateMs, outputTokens)) {
-		rateBasis = "request";
-		rateMs = endMs - pending.requestStartMs;
-	}
-	return {
-		version: 3,
-		ttftMs: firstDeltaMs === undefined ? undefined : firstDeltaMs - pending.requestStartMs,
-		firstTextMs: firstTextMs === undefined ? undefined : firstTextMs - pending.requestStartMs,
-		rateMs,
-		outputTokens,
-		stopReason: message.stopReason ?? "unknown",
-		rateBasis,
-	};
+	const latency = agg.textCount > 0 ? agg.textSumMs / agg.textCount : agg.legacySumMs / agg.legacyCount;
+	return `${fmtSeconds(latency)} · ${fmtTps(agg.totalTokens, agg.durationMs)} tok/s`;
 }
 
 export function readGlobalState(path = globalStatePath()): boolean | undefined {
@@ -238,57 +173,10 @@ export function aggregatesFromBranch(entries: readonly SessionEntry[]): Aggregat
 	return scanBranch(entries).agg;
 }
 
-/** Block ends carry cumulative content, not necessarily another chunk. */
-function newOutput(event: AssistantMessageEvent, blocks: Map<number, string>): "visible" | "other" | undefined {
-	switch (event.type) {
-		case "toolcall_end": {
-			// Responses can deliver arguments without deltas. The start's live
-			// partial may already show them, so only trust the completed call.
-			const args = event.toolCall.arguments;
-			if (!Object.keys(args).length) return;
-			const previous = blocks.get(event.contentIndex);
-			if (previous) {
-				try {
-					if (isDeepStrictEqual(JSON.parse(previous), args)) return;
-				} catch {
-					// The completed call can supply the rest of an incomplete JSON stream.
-				}
-			}
-			blocks.set(event.contentIndex, JSON.stringify(args));
-			return "other";
-		}
-		case "toolcall_delta":
-		case "text_delta":
-		case "thinking_delta": {
-			if (!event.delta) return;
-			const index = event.contentIndex;
-			blocks.set(index, (blocks.get(index) ?? "") + event.delta);
-			return event.type === "text_delta" && /\S/.test(event.delta) ? "visible" : "other";
-		}
-		case "thinking_start": {
-			// partial is live and may already contain later deltas. Only redacted
-			// thinking is delivered complete at start by pi-ai.
-			const block = event.partial.content[event.contentIndex];
-			if (block?.type !== "thinking" || !block.redacted || blocks.has(event.contentIndex)) return;
-			blocks.set(event.contentIndex, block.thinking);
-			return "other";
-		}
-		case "text_end":
-		case "thinking_end": {
-			const previous = blocks.get(event.contentIndex) ?? "";
-			if (previous.startsWith(event.content)) return;
-			blocks.set(event.contentIndex, event.content);
-			return event.type === "text_end" && /\S/.test(event.content) ? "visible" : "other";
-		}
-		default:
-			return;
-	}
-}
-
 export default function piTps(pi: ExtensionAPI) {
 	// On/off controls recording and the footer, not saved measurements.
 	let active = readGlobalState() ?? false;
-	let pending: (PendingTiming & { blocks: Map<number, string> }) | undefined;
+	let pending: { startMs: number; firstTextMs?: number } | undefined;
 	// Pi finishes each assistant turn before starting the next one.
 	let completed: Metric | undefined;
 	let agg = emptyAggregates();
@@ -302,46 +190,30 @@ export default function piTps(pi: ExtensionAPI) {
 		if (!active || event.message.role !== "assistant") return;
 		// Anchor Pi's invocation timestamp to the monotonic clock once, so wall
 		// clock changes during the stream do not skew elapsed time.
-		pending = {
-			requestStartMs: performance.now() - Math.max(0, Date.now() - event.message.timestamp),
-			firstDeltaMs: undefined,
-			firstTextMs: undefined,
-			sawMoreOutput: false,
-			blocks: new Map(),
-		};
+		pending = { startMs: performance.now() - Math.max(0, Date.now() - event.message.timestamp) };
 	});
 
-	pi.on("message_update", (event) => {
-		if (!pending || (pending.sawMoreOutput && pending.firstTextMs !== undefined)) return;
-		const output = newOutput(event.assistantMessageEvent, pending.blocks);
-		if (!output) return;
-		const now = performance.now();
-		if (pending.firstDeltaMs === undefined) pending.firstDeltaMs = now;
-		// Require separated output, not just a delayed message_end.
-		else if (now - pending.firstDeltaMs >= MIN_STREAM_SPAN_MS) pending.sawMoreOutput = true;
-		if (output === "visible") pending.firstTextMs ??= now;
+	pi.on("message_update", ({ assistantMessageEvent: event }) => {
+		if (!pending || pending.firstTextMs !== undefined) return;
+		const text = event.type === "text_delta" ? event.delta : event.type === "text_end" ? event.content : undefined;
+		if (text && /\S/.test(text)) pending.firstTextMs = performance.now() - pending.startMs;
 	});
 
-	pi.on("message_end", (event, ctx) => {
-		if (event.message.role !== "assistant") return;
+	pi.on("message_end", ({ message }, ctx) => {
+		if (message.role !== "assistant") return;
 		const started = pending;
 		pending = undefined;
-		if (!started || !hasRequestScopedTiming(event.message)) return;
+		if (started?.firstTextMs === undefined || !hasRequestScopedTiming(message)) return;
+		if (!COMPLETED_STOP_REASONS.has(message.stopReason) || !hasVisibleText(message)) return;
 
-		// Use the provider stream's monotonic duration so earlier message_end
-		// handlers cannot add their dispatch time to throughput.
-		const endMs = event.message.durationMs === undefined
-			? performance.now()
-			: started.requestStartMs + event.message.durationMs;
-		const metric = metricFromTiming(started, event.message, endMs);
-		// Only completed responses with visible prose have meaningful
-		// latency/throughput. Tool-only, failed, aborted, and empty streams must
-		// not create rows or contaminate the session averages. Require observed
-		// visible text so new metrics never masquerade as legacy first-token data.
-		// Text accompanying tool calls is still user-visible and worth timing.
-		if (metric.firstTextMs === undefined || !isUsableMetric(metric) || !hasVisibleText(event.message)) return;
-
-		record(agg, metric);
+		// Pi times the provider stream independently of extension event dispatch.
+		const metric: Metric = {
+			version: 4,
+			firstTextMs: started.firstTextMs,
+			durationMs: message.durationMs ?? performance.now() - started.startMs,
+			outputTokens: message.usage?.output,
+		};
+		if (!record(agg, metric)) return;
 		completed = metric;
 		updateFooter(ctx);
 	});
@@ -382,10 +254,8 @@ export default function piTps(pi: ExtensionAPI) {
 					break;
 				case "reset":
 					agg = emptyAggregates();
-					// A metric measured earlier in the same turn flushes after this
-					// marker, so it survives a reload and counts toward the fresh
-					// averages. Re-record it now to keep the live footer consistent.
-					recordInFlight(agg, completed);
+					// Don't append a pre-reset response after the reset marker.
+					completed = undefined;
 					pi.appendEntry(RESET_ENTRY, {});
 					updateFooter(ctx);
 					ctx.ui.notify("Timing averages reset.", "info");
@@ -393,7 +263,8 @@ export default function piTps(pi: ExtensionAPI) {
 				case "status":
 					// Read-only: report without appending a redundant state entry
 					// or rewriting the global value.
-					const detail = agg.rateBasis ? ` Throughput window: ${agg.rateBasis}.` : "";
+					const count = agg.textCount + agg.legacyCount;
+					const detail = count ? ` ${count} response${count === 1 ? "" : "s"} · ${agg.totalTokens} output tokens / ${fmtSeconds(agg.durationMs)} request time.` : "";
 					ctx.ui.notify(`Request timing ${active ? "on" : "off"}.${detail}`, "info");
 					return;
 				default:
