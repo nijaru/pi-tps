@@ -161,7 +161,7 @@ export function aggregatesFromBranch(entries: readonly SessionEntry[]): Aggregat
 export default function piTps(pi: ExtensionAPI) {
 	// On/off controls recording and the footer, not saved measurements.
 	let active = readGlobalState() ?? true;
-	let pending: { startMs: number; lastUpdateMs: number; firstTextMs?: number } | undefined;
+	let pending: { startMs: number; minDurationMs: number; firstTextMs?: number } | undefined;
 	// Pi finishes each assistant turn before starting the next one.
 	let completed: Metric | undefined;
 	let agg = emptyAggregates();
@@ -176,15 +176,18 @@ export default function piTps(pi: ExtensionAPI) {
 		// Anchor Pi's invocation timestamp to the monotonic clock once, so wall
 		// clock changes during the stream do not skew elapsed time.
 		const elapsed = Math.max(0, Date.now() - event.message.timestamp);
-		pending = { startMs: performance.now() - elapsed, lastUpdateMs: elapsed };
+		pending = { startMs: performance.now() - elapsed, minDurationMs: elapsed };
 	});
 
 	pi.on("message_update", ({ assistantMessageEvent: event }) => {
 		if (!pending) return;
-		pending.lastUpdateMs = performance.now() - pending.startMs;
+		const elapsed = performance.now() - pending.startMs;
+		// Pi shares a live partial. Once stamped with a duration, queued updates
+		// no longer establish that the provider was still streaming at dispatch.
+		if (!("partial" in event) || event.partial.durationMs === undefined) pending.minDurationMs = elapsed;
 		if (pending.firstTextMs !== undefined) return;
 		const text = event.type === "text_delta" ? event.delta : event.type === "text_end" ? event.content : undefined;
-		if (text && /\S/.test(text)) pending.firstTextMs = pending.lastUpdateMs;
+		if (text && /\S/.test(text)) pending.firstTextMs = elapsed;
 	});
 
 	pi.on("message_end", ({ message }, ctx) => {
@@ -193,13 +196,13 @@ export default function piTps(pi: ExtensionAPI) {
 		pending = undefined;
 		if (!started || !hasRequestScopedTiming(message) || !COMPLETED_STOP_REASONS.has(message.stopReason)) return;
 
-		// Prefer Pi's duration to exclude slow message_end handlers. If even the
-		// last stream update arrived later, use the full observed request instead.
+		// Only fall back to message_end when Pi supplied no duration. Otherwise
+		// bound short reports by the observed stream, not by later handlers.
 		const reported = message.durationMs;
 		if (reported !== undefined && (!nonnegative(reported) || reported < MIN_REQUEST_MS)) return;
-		const durationMs = reported === undefined || started.lastUpdateMs > reported + ROUNDING_MS
+		const durationMs = reported === undefined
 			? performance.now() - started.startMs
-			: reported;
+			: Math.max(reported, started.minDurationMs, started.firstTextMs ?? 0);
 		const metric = readMetric({
 			version: 4,
 			firstTextMs: hasVisibleText(message) ? started.firstTextMs : undefined,

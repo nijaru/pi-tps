@@ -29,7 +29,9 @@ Turning timing off hides the footer and discards unfinished requests without los
 ## Metrics
 
 - **Latency** — time from provider invocation (the assistant message timestamp) to the first observed non-blank visible text, whether it arrives as a delta or a completed text block. Thinking does not stop this clock, whether Pi shows or hides thinking blocks. It includes provider-side request preparation and the wait for reasoning, but not Pi’s earlier credential lookup.
-- **Throughput** — total reported output tokens divided by total request time for the same responses. Pi times the full provider stream, including the wait before output starts. If Pi supplies no duration or an update arrives more than 1 ms past the reported duration, pi-tps uses the elapsed time from the assistant timestamp to the observed message end. That fallback can include extension dispatch delays. Reported reasoning tokens are already included in output.
+- **Throughput** — total reported output tokens divided by total request time for the same responses. Pi times the full provider stream, including the wait before output starts. Reported reasoning tokens are already included in output.
+
+Pi can finish timing a stream before extensions receive all its events. A queued update on an already timed response doesn’t extend the request just because it arrived late. To avoid inflated rates, pi-tps uses at least the time to the first visible text and the last update observed while the stream appeared active. This can underestimate throughput if a provider sends delayed snapshots without timing information. Only when Pi supplies no duration does pi-tps use the observed message end, which can include other extensions’ processing time.
 
 The footer shows mean visible-text latency and pooled throughput for the active branch since the last reset. This is effective request throughput, not raw decode speed. Longer prompts and slower request setup can lower it even when the model generates text at the same speed.
 

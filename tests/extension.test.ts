@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, mock, setSystemTime, spyOn, test } from 
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import piTps, { METRIC_ENTRY, RESET_ENTRY } from "../extensions/index.ts";
 
@@ -158,15 +159,53 @@ test.each([true, false])("late tool updates invalidate a short provider window (
 	await f.emit("message_start", { message });
 	tick(1050);
 	if (visible) await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "ok" } });
-	tick(3900);
-	await f.emit("message_update", { assistantMessageEvent: { type: "toolcall_delta", delta: "{}" } });
 	tick(4000);
+	await f.emit("message_update", { assistantMessageEvent: { type: "toolcall_delta", delta: "{}", partial: { content } } });
+	tick(6000); // delayed message_end is not evidence of more generation
 	await f.emit("message_end", { message });
 	await f.emit("turn_end", { message });
 	expect(f.entries[0]?.data).toMatchObject({ durationMs: 3000 });
 	await f.emit("session_tree", {});
 	await f.emit("tps", "status");
 	expect(f.notices.at(-1)).toContain("33.3 tok/s");
+});
+
+test.each([0, 2, 1500])("Pi stream timing survives a queued text_end (+%i ms) and slow message_end", async delay => {
+	const f = fixture();
+	const tick = clock();
+	tick(1000);
+	const stream = createAssistantMessageEventStream();
+	const message = {
+		role: "assistant", timestamp: Date.now(), stopReason: "stop", usage: { output: 100 },
+		content: [{ type: "text", text: "ok" }],
+	} as AssistantMessage;
+	stream.push({ type: "start", partial: message });
+	stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
+	for await (const event of stream) {
+		if (event.type === "start") await f.emit("message_start", { message: event.partial });
+		if (event.type === "text_delta") {
+			tick(1500);
+			await f.emit("message_update", { assistantMessageEvent: event });
+			// The producer finishes before the consumer processes the queued block end.
+			tick(3000);
+			stream.push({ type: "text_end", contentIndex: 0, content: "ok", partial: message });
+			stream.push({ type: "done", reason: "stop", message });
+		}
+		if (event.type === "text_end") {
+			tick(3000 + delay);
+			await f.emit("message_update", { assistantMessageEvent: event });
+		}
+		if (event.type === "done") {
+			expect(event.message.durationMs).toBe(2000);
+			tick(5000);
+			await f.emit("message_end", { message: event.message });
+		}
+	}
+	await f.emit("turn_end", { message });
+	expect(f.entries[0]?.data).toMatchObject({ durationMs: 2000 });
+	expect(f.statuses.at(-1)).toBe("· 0.50s · 50.0 tok/s");
+	await f.emit("session_tree", {});
+	expect(f.statuses.at(-1)).toBe("· 0.50s · 50.0 tok/s");
 });
 
 test("provider duration excludes slow earlier message_end handlers", async () => {
@@ -272,6 +311,26 @@ test("agent_end flushes once and excludes time between model requests", async ()
 	}
 	expect(f.entries).toHaveLength(2);
 	expect(f.statuses.at(-1)).toBe("· 1.00s · 20.0 tok/s");
+});
+
+test.each([
+	{ times: [3934, 3940, 3967], end: 4100, output: 64, rate: "20.6" },
+	{ times: [3086, 3100, 3286], end: 3286, output: 192, rate: "84.0" },
+])("buffered delivery of $output tokens includes the initial wait", async ({ times, end, output, rate }) => {
+	const f = fixture();
+	const tick = clock();
+	const message = { role: "assistant", timestamp: 1000, stopReason: "stop", usage: { output }, content: [{ type: "text", text: "abc" }] };
+	tick(1000);
+	await f.emit("message_start", { message });
+	for (const [i, time] of times.entries()) {
+		tick(time);
+		await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "abc"[i], partial: message } });
+	}
+	tick(end);
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries[0]?.data).toMatchObject({ durationMs: end - 1000, outputTokens: output });
+	expect(f.statuses.at(-1)).toEndWith(`· ${rate} tok/s`);
 });
 
 test("restoring a saved delivery burst includes the wait before first output", async () => {
