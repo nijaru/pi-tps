@@ -164,13 +164,14 @@ test.each([true, false])("late tool updates invalidate a short provider window (
 	tick(6000); // delayed message_end is not evidence of more generation
 	await f.emit("message_end", { message });
 	await f.emit("turn_end", { message });
-	expect(f.entries[0]?.data).toMatchObject({ durationMs: 3000 });
+	expect(f.entries).toEqual([]);
 	await f.emit("session_tree", {});
 	await f.emit("tps", "status");
-	expect(f.notices.at(-1)).toContain("33.3 tok/s");
+	expect(f.notices.at(-1)).toBe("Request timing on.");
 });
 
-test.each([0, 2, 1500])("Pi stream timing survives a queued text_end (+%i ms) and slow message_end", async delay => {
+// Pi can finish a response while earlier extension callbacks are still queued.
+async function timedStream(firstAt: number, doneAt: number, lastAt: number, preset?: number) {
 	const f = fixture();
 	const tick = clock();
 	tick(1000);
@@ -181,31 +182,68 @@ test.each([0, 2, 1500])("Pi stream timing survives a queued text_end (+%i ms) an
 	} as AssistantMessage;
 	stream.push({ type: "start", partial: message });
 	stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
+	function finish() {
+		tick(doneAt);
+		stream.push({ type: "text_end", contentIndex: 0, content: "ok", partial: message });
+		// Pi preserves a duration supplied by a provider instead of measuring it.
+		if (preset !== undefined) message.durationMs = preset;
+		stream.push({ type: "done", reason: "stop", message });
+	}
 	for await (const event of stream) {
-		if (event.type === "start") await f.emit("message_start", { message: event.partial });
+		if (event.type === "start") {
+			await f.emit("message_start", { message: event.partial });
+			if (firstAt >= doneAt) finish();
+		}
 		if (event.type === "text_delta") {
-			tick(1500);
+			tick(firstAt);
 			await f.emit("message_update", { assistantMessageEvent: event });
-			// The producer finishes before the consumer processes the queued block end.
-			tick(3000);
-			stream.push({ type: "text_end", contentIndex: 0, content: "ok", partial: message });
-			stream.push({ type: "done", reason: "stop", message });
+			if (firstAt < doneAt) finish();
 		}
 		if (event.type === "text_end") {
-			tick(3000 + delay);
+			tick(lastAt);
 			await f.emit("message_update", { assistantMessageEvent: event });
 		}
 		if (event.type === "done") {
-			expect(event.message.durationMs).toBe(2000);
-			tick(5000);
+			expect(event.message.durationMs).toBe(preset ?? doneAt - 1000);
+			tick(lastAt + 5000); // unrelated work in a slow message_end handler
 			await f.emit("message_end", { message: event.message });
 		}
 	}
 	await f.emit("turn_end", { message });
+	return f;
+}
+
+test.each([0, 2, 1500])("queued text_end (+%i ms) does not stretch Pi's duration", async delay => {
+	const f = await timedStream(1500, 3000, 3000 + delay);
 	expect(f.entries[0]?.data).toMatchObject({ durationMs: 2000 });
 	expect(f.statuses.at(-1)).toBe("· 0.50s · 50.0 tok/s");
 	await f.emit("session_tree", {});
 	expect(f.statuses.at(-1)).toBe("· 0.50s · 50.0 tok/s");
+});
+
+test("queued first text measures delivery latency separately from stream duration", async () => {
+	const f = await timedStream(4500, 3000, 4500);
+	expect(f.entries[0]?.data).toMatchObject({ durationMs: 2000, firstTextMs: 3500 });
+	expect(f.statuses.at(-1)).toBe("· 3.50s · 50.0 tok/s");
+	const resumed = fixture(JSON.parse(JSON.stringify(f.entries[0]?.data)));
+	await resumed.emit("session_start", {});
+	expect(resumed.statuses.at(-1)).toBe(f.statuses.at(-1));
+});
+
+test("delivery lag can equal the request duration but not exceed it", async () => {
+	const accepted = await timedStream(1500, 3000, 5000);
+	expect(accepted.entries[0]?.data).toMatchObject({ durationMs: 2000 });
+	const rejected = await timedStream(1500, 3000, 5001);
+	expect(rejected.entries).toEqual([]);
+	expect(rejected.statuses.at(-1)).toBeUndefined();
+});
+
+test("a preset 10 ms duration cannot mask a three-second stream", async () => {
+	const f = await timedStream(1010, 4000, 4000, 10);
+	expect(f.entries).toEqual([]);
+	expect(f.statuses.at(-1)).toBeUndefined();
+	await f.emit("session_tree", {});
+	expect(f.statuses.at(-1)).toBeUndefined();
 });
 
 test("provider duration excludes slow earlier message_end handlers", async () => {
