@@ -25,6 +25,11 @@ function hasRequestScopedTiming(message: AssistantMessage): boolean {
 	return message.api !== "agy-bridge";
 }
 
+// Pi rounds stream duration to milliseconds. Require at least ten clock ticks
+// and allow one tick of disagreement with observations on the local clock.
+const MIN_REQUEST_MS = 10;
+const ROUNDING_MS = 1;
+
 interface Metric {
 	version: 4;
 	firstTextMs?: number;
@@ -57,15 +62,18 @@ function readMetric(data: unknown): Metric | undefined {
 	if (!nonnegative(outputTokens) || !Number.isSafeInteger(outputTokens) || outputTokens === 0) return;
 	if (firstTextMs !== undefined && !nonnegative(firstTextMs)) return;
 	let requestMs = durationMs;
+	let observedMs = firstTextMs;
 	if (version === 3) {
 		if (!nonnegative(ttftMs) || !nonnegative(rateMs) || rateMs === 0) return;
 		if (rateBasis !== "stream" && rateBasis !== "request") return;
 		if (typeof stopReason !== "string" || !COMPLETED_STOP_REASONS.has(stopReason)) return;
 		if (firstTextMs !== undefined && firstTextMs < ttftMs) return;
+		observedMs ??= ttftMs;
 		// A stream window omits the initial wait; a request already includes it.
 		requestMs = rateBasis === "stream" ? ttftMs + rateMs : rateMs;
 	} else if (version !== 4) return;
-	if (!nonnegative(requestMs) || requestMs === 0) return;
+	if (!nonnegative(requestMs) || requestMs < MIN_REQUEST_MS) return;
+	if (observedMs !== undefined && observedMs > requestMs + ROUNDING_MS) return;
 	return { version: 4, outputTokens, durationMs: requestMs, firstTextMs };
 }
 
@@ -153,7 +161,7 @@ export function aggregatesFromBranch(entries: readonly SessionEntry[]): Aggregat
 export default function piTps(pi: ExtensionAPI) {
 	// On/off controls recording and the footer, not saved measurements.
 	let active = readGlobalState() ?? true;
-	let pending: { startMs: number; firstTextMs?: number } | undefined;
+	let pending: { startMs: number; lastUpdateMs: number; firstTextMs?: number } | undefined;
 	// Pi finishes each assistant turn before starting the next one.
 	let completed: Metric | undefined;
 	let agg = emptyAggregates();
@@ -167,13 +175,16 @@ export default function piTps(pi: ExtensionAPI) {
 		if (!active || event.message.role !== "assistant") return;
 		// Anchor Pi's invocation timestamp to the monotonic clock once, so wall
 		// clock changes during the stream do not skew elapsed time.
-		pending = { startMs: performance.now() - Math.max(0, Date.now() - event.message.timestamp) };
+		const elapsed = Math.max(0, Date.now() - event.message.timestamp);
+		pending = { startMs: performance.now() - elapsed, lastUpdateMs: elapsed };
 	});
 
 	pi.on("message_update", ({ assistantMessageEvent: event }) => {
-		if (!pending || pending.firstTextMs !== undefined) return;
+		if (!pending) return;
+		pending.lastUpdateMs = performance.now() - pending.startMs;
+		if (pending.firstTextMs !== undefined) return;
 		const text = event.type === "text_delta" ? event.delta : event.type === "text_end" ? event.content : undefined;
-		if (text && /\S/.test(text)) pending.firstTextMs = performance.now() - pending.startMs;
+		if (text && /\S/.test(text)) pending.firstTextMs = pending.lastUpdateMs;
 	});
 
 	pi.on("message_end", ({ message }, ctx) => {
@@ -182,11 +193,17 @@ export default function piTps(pi: ExtensionAPI) {
 		pending = undefined;
 		if (!started || !hasRequestScopedTiming(message) || !COMPLETED_STOP_REASONS.has(message.stopReason)) return;
 
-		// Pi times the provider stream independently of extension event dispatch.
+		// Prefer Pi's duration to exclude slow message_end handlers. If even the
+		// last stream update arrived later, use the full observed request instead.
+		const reported = message.durationMs;
+		if (reported !== undefined && (!nonnegative(reported) || reported < MIN_REQUEST_MS)) return;
+		const durationMs = reported === undefined || started.lastUpdateMs > reported + ROUNDING_MS
+			? performance.now() - started.startMs
+			: reported;
 		const metric = readMetric({
 			version: 4,
 			firstTextMs: hasVisibleText(message) ? started.firstTextMs : undefined,
-			durationMs: message.durationMs ?? performance.now() - started.startMs,
+			durationMs,
 			outputTokens: message.usage?.output,
 		});
 		if (!metric) return;

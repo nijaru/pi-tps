@@ -29,11 +29,11 @@ Turning timing off hides the footer and discards unfinished requests without los
 ## Metrics
 
 - **Latency** — time from provider invocation (the assistant message timestamp) to the first observed non-blank visible text, whether it arrives as a delta or a completed text block. Thinking does not stop this clock, whether Pi shows or hides thinking blocks. It includes provider-side request preparation and the wait for reasoning, but not Pi’s earlier credential lookup.
-- **Throughput** — total reported output tokens divided by total request time for the same responses. Pi times the full provider stream, including the wait before output starts. If Pi supplies no duration, pi-tps measures from the assistant timestamp to the observed message end. Reported reasoning tokens are already included in output.
+- **Throughput** — total reported output tokens divided by total request time for the same responses. Pi times the full provider stream, including the wait before output starts. If Pi supplies no duration or an update arrives more than 1 ms past the reported duration, pi-tps uses the elapsed time from the assistant timestamp to the observed message end. That fallback can include extension dispatch delays. Reported reasoning tokens are already included in output.
 
 The footer shows mean visible-text latency and pooled throughput for the active branch since the last reset. This is effective request throughput, not raw decode speed. Longer prompts and slower request setup can lower it even when the model generates text at the same speed.
 
-All completed assistant requests with positive output usage and duration count toward throughput, including tool-only responses. Only requests with observed visible text count toward latency. Until one qualifies, the footer stays hidden; `/tps status` still reports throughput and sample counts. Tool execution, nested calls, failed requests and aborted responses don’t count.
+Completed assistant requests with usable timing and positive output usage count toward throughput, including tool-only responses. Pi rounds durations to milliseconds, so pi-tps skips invalid durations and requests shorter than 10 ms. Saved measurements that place the first output beyond the request window by more than 1 ms are also skipped. Only requests with observed visible text count toward latency. Until one qualifies, the footer stays hidden; `/tps status` still reports throughput and sample counts. Tool execution, nested calls, failed requests and aborted responses don’t count.
 
 Older stream measurements now include the saved wait before first output. Older rows without visible-text timing contribute only to throughput. Tool-only requests that previous versions never recorded aren’t backfilled.
 

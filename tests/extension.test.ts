@@ -134,6 +134,41 @@ test("hidden Responses reasoning uses visible-text latency and the full request 
 	expect(f.statuses.at(-1)).toBe("· 0.50s · 100 tok/s");
 });
 
+test.each([1, 0, -1, NaN, Infinity])("unreliable duration %s never reaches the footer or history", async durationMs => {
+	const f = fixture();
+	const tick = clock();
+	const message = { role: "assistant", timestamp: 1000, durationMs, stopReason: "stop", usage: { output: 100 }, content: [{ type: "text", text: "ok" }] };
+	tick(1000);
+	await f.emit("message_start", { message });
+	tick(3900);
+	await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "ok" } });
+	tick(4000);
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.statuses.at(-1)).toBeUndefined();
+	expect(f.entries).toEqual([]);
+});
+
+test.each([true, false])("late tool updates invalidate a short provider window (visible text: %s)", async visible => {
+	const f = fixture();
+	const tick = clock();
+	const content = visible ? [{ type: "text", text: "ok" }] : [];
+	const message = { role: "assistant", timestamp: 1000, durationMs: 100, stopReason: "toolUse", usage: { output: 100 }, content };
+	tick(1000);
+	await f.emit("message_start", { message });
+	tick(1050);
+	if (visible) await f.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "ok" } });
+	tick(3900);
+	await f.emit("message_update", { assistantMessageEvent: { type: "toolcall_delta", delta: "{}" } });
+	tick(4000);
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries[0]?.data).toMatchObject({ durationMs: 3000 });
+	await f.emit("session_tree", {});
+	await f.emit("tps", "status");
+	expect(f.notices.at(-1)).toContain("33.3 tok/s");
+});
+
 test("provider duration excludes slow earlier message_end handlers", async () => {
 	const f = fixture();
 	const tick = clock();

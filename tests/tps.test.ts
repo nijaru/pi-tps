@@ -47,6 +47,19 @@ describe("saved metrics", () => {
 			{ rateBasis: "other" }, { ttftMs: -1 }, { firstTextMs: 900 }, { rateMs: 0 }, { outputTokens: 0 },
 		]) expect(aggregatesFromBranch(branch([METRIC_ENTRY, metric(bad)]))).toEqual(emptyAggregates());
 	});
+	test("rejects contradictory and near-zero timings without capping valid rates", () => {
+		const fast = { version: 4, outputTokens: 1000, durationMs: 500, firstTextMs: 100 };
+		const agg = aggregatesFromBranch(branch(
+			[METRIC_ENTRY, fast],
+			[METRIC_ENTRY, { ...fast, durationMs: 1, firstTextMs: 2900 }],
+			[METRIC_ENTRY, { ...fast, durationMs: 1, firstTextMs: undefined }],
+			[METRIC_ENTRY, { ...fast, durationMs: 100, firstTextMs: 2900 }],
+			[METRIC_ENTRY, metric({ rateBasis: "request", ttftMs: 2900, rateMs: 100 })],
+			[METRIC_ENTRY, metric({ rateBasis: "stream", ttftMs: 100, rateMs: 100, firstTextMs: 2900 })],
+		));
+		expect(agg.requests).toBe(1);
+		expect(summaryLine(agg)).toBe("0.10s · 2000 tok/s");
+	});
 	test("rejects malformed numbers before aggregation", () => {
 		const fresh = { version: 4, durationMs: 2000, firstTextMs: 500, outputTokens: 50 };
 		for (const value of [null, "100", NaN, Infinity, -1, undefined]) {
