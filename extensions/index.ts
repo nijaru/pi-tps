@@ -10,7 +10,6 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export const STATE_ENTRY = "tps-state";
 export const METRIC_ENTRY = "tps-metric";
 export const RESET_ENTRY = "tps-reset";
 export const STATUS_KEY = "tps";
@@ -26,9 +25,9 @@ function hasRequestScopedTiming(message: AssistantMessage): boolean {
 	return message.api !== "agy-bridge";
 }
 
-export interface Metric {
+interface Metric {
 	version: 4;
-	firstTextMs: number;
+	firstTextMs?: number;
 	durationMs: number;
 	outputTokens: number;
 }
@@ -38,8 +37,7 @@ export const emptyAggregates = () => ({
 	durationMs: 0,
 	textSumMs: 0,
 	textCount: 0,
-	legacySumMs: 0,
-	legacyCount: 0,
+	requests: 0,
 });
 type Aggregates = ReturnType<typeof emptyAggregates>;
 
@@ -51,39 +49,34 @@ export function hasVisibleText(message: AssistantMessage): boolean {
 	return message.content.some((part) => part.type === "text" && part.text.trim().length > 0);
 }
 
-/** Only legacy rows can have first-output latency instead of first visible text. */
-function readMetric(data: unknown) {
+/** Normalize saved rows without substituting first thinking for first visible text. */
+function readMetric(data: unknown): Metric | undefined {
 	if (!data || typeof data !== "object") return;
 	const { version, firstTextMs, durationMs, outputTokens, ttftMs, rateMs, rateBasis, stopReason } =
 		data as Record<string, unknown>;
-	if (!nonnegative(outputTokens) || outputTokens === 0) return;
-	if (version === 4) {
-		if (!nonnegative(firstTextMs) || !nonnegative(durationMs) || durationMs === 0) return;
-		return { outputTokens, durationMs, latency: firstTextMs, legacy: false };
-	}
-	if (version !== 3 || !nonnegative(ttftMs) || !nonnegative(rateMs) || rateMs === 0) return;
-	if (rateBasis !== "stream" && rateBasis !== "request") return;
-	if (typeof stopReason !== "string" || !COMPLETED_STOP_REASONS.has(stopReason)) return;
-	if (firstTextMs !== undefined && (!nonnegative(firstTextMs) || firstTextMs < ttftMs)) return;
-	// A stream window omits the initial wait; a request already includes it.
-	const requestMs = rateBasis === "stream" ? ttftMs + rateMs : rateMs;
-	if (!Number.isFinite(requestMs)) return;
-	return { outputTokens, durationMs: requestMs, latency: firstTextMs ?? ttftMs, legacy: firstTextMs === undefined };
+	if (!nonnegative(outputTokens) || !Number.isSafeInteger(outputTokens) || outputTokens === 0) return;
+	if (firstTextMs !== undefined && !nonnegative(firstTextMs)) return;
+	let requestMs = durationMs;
+	if (version === 3) {
+		if (!nonnegative(ttftMs) || !nonnegative(rateMs) || rateMs === 0) return;
+		if (rateBasis !== "stream" && rateBasis !== "request") return;
+		if (typeof stopReason !== "string" || !COMPLETED_STOP_REASONS.has(stopReason)) return;
+		if (firstTextMs !== undefined && firstTextMs < ttftMs) return;
+		// A stream window omits the initial wait; a request already includes it.
+		requestMs = rateBasis === "stream" ? ttftMs + rateMs : rateMs;
+	} else if (version !== 4) return;
+	if (!nonnegative(requestMs) || requestMs === 0) return;
+	return { version: 4, outputTokens, durationMs: requestMs, firstTextMs };
 }
 
-function record(agg: Aggregates, data: unknown): boolean {
-	const sample = readMetric(data);
-	if (!sample) return false;
+function record(agg: Aggregates, sample: Metric): void {
+	agg.requests++;
 	agg.totalTokens += sample.outputTokens;
 	agg.durationMs += sample.durationMs;
-	if (sample.legacy) {
-		agg.legacySumMs += sample.latency;
-		agg.legacyCount++;
-	} else {
-		agg.textSumMs += sample.latency;
+	if (sample.firstTextMs !== undefined) {
+		agg.textSumMs += sample.firstTextMs;
 		agg.textCount++;
 	}
-	return true;
 }
 
 export function fmtSeconds(ms: number): string {
@@ -98,10 +91,19 @@ export function fmtTps(tokens: number, ms: number): string {
 
 /** Footer line for the session: averages, or undefined before the first measurement. */
 export function summaryLine(agg: Aggregates): string | undefined {
-	if (agg.textCount === 0 && agg.legacyCount === 0) return undefined;
-	// Prefer visible-text timing without blending it with legacy first-token data.
-	const latency = agg.textCount > 0 ? agg.textSumMs / agg.textCount : agg.legacySumMs / agg.legacyCount;
-	return `${fmtSeconds(latency)} · ${fmtTps(agg.totalTokens, agg.durationMs)} tok/s`;
+	if (!agg.textCount) return;
+	return `${fmtSeconds(agg.textSumMs / agg.textCount)} · ${fmtTps(agg.totalTokens, agg.durationMs)} tok/s`;
+}
+
+function status(active: boolean, agg: Aggregates): string {
+	const state = `Request timing ${active ? "on" : "off"}.`;
+	if (!agg.requests) return state;
+	const latency = agg.textCount ? fmtSeconds(agg.textSumMs / agg.textCount) : "not observed";
+	return [
+		`${state} ${agg.requests} request${agg.requests === 1 ? "" : "s"}`,
+		`First visible text: ${latency} (${agg.textCount} of ${agg.requests})`,
+		`Throughput: ${fmtTps(agg.totalTokens, agg.durationMs)} tok/s (${agg.totalTokens} output tokens / ${fmtSeconds(agg.durationMs)})`,
+	].join("\n");
 }
 
 export function readGlobalState(path = globalStatePath()): boolean | undefined {
@@ -129,53 +131,28 @@ export function writeGlobalState(active: boolean, path = globalStatePath()): voi
 	}
 }
 
-interface BranchState {
-	active: boolean | undefined;
-	agg: Aggregates;
-}
-
-/** One pass over the branch: latest on/off state plus aggregates honoring the latest reset. */
-function scanBranch(entries: readonly SessionEntry[]): BranchState {
-	let active: boolean | undefined;
+/** Replay the active branch only, in persistence order. */
+export function aggregatesFromBranch(entries: readonly SessionEntry[]): Aggregates {
 	let agg = emptyAggregates();
 	let supportedTurn = true;
 	for (const entry of entries) {
-		// Old rows did not store the API. They're appended after the assistant
-		// and any tool results, before the next assistant message on the branch.
+		// Historical metrics follow their assistant message and any tool results.
 		if (entry.type === "message" && entry.message.role === "assistant") {
 			supportedTurn = hasRequestScopedTiming(entry.message);
 		}
 		if (entry.type !== "custom") continue;
-		switch (entry.customType) {
-			case STATE_ENTRY: {
-				const value = (entry.data as { active?: unknown } | null | undefined)?.active;
-				if (typeof value === "boolean") active = value;
-				break;
-			}
-			case RESET_ENTRY:
-				agg = emptyAggregates();
-				break;
-			case METRIC_ENTRY:
-				if (supportedTurn) record(agg, entry.data);
-				break;
+		if (entry.customType === RESET_ENTRY) agg = emptyAggregates();
+		if (entry.customType === METRIC_ENTRY && supportedTurn) {
+			const metric = readMetric(entry.data);
+			if (metric) record(agg, metric);
 		}
 	}
-	return { active, agg };
-}
-
-/** Restore the latest on/off state recorded on the active session branch. */
-export function activeFromBranch(entries: readonly SessionEntry[]): boolean | undefined {
-	return scanBranch(entries).active;
-}
-
-/** Recompute session aggregates from the active branch, honoring the latest reset marker. */
-export function aggregatesFromBranch(entries: readonly SessionEntry[]): Aggregates {
-	return scanBranch(entries).agg;
+	return agg;
 }
 
 export default function piTps(pi: ExtensionAPI) {
 	// On/off controls recording and the footer, not saved measurements.
-	let active = readGlobalState() ?? false;
+	let active = readGlobalState() ?? true;
 	let pending: { startMs: number; firstTextMs?: number } | undefined;
 	// Pi finishes each assistant turn before starting the next one.
 	let completed: Metric | undefined;
@@ -203,17 +180,17 @@ export default function piTps(pi: ExtensionAPI) {
 		if (message.role !== "assistant") return;
 		const started = pending;
 		pending = undefined;
-		if (started?.firstTextMs === undefined || !hasRequestScopedTiming(message)) return;
-		if (!COMPLETED_STOP_REASONS.has(message.stopReason) || !hasVisibleText(message)) return;
+		if (!started || !hasRequestScopedTiming(message) || !COMPLETED_STOP_REASONS.has(message.stopReason)) return;
 
 		// Pi times the provider stream independently of extension event dispatch.
-		const metric: Metric = {
+		const metric = readMetric({
 			version: 4,
-			firstTextMs: started.firstTextMs,
+			firstTextMs: hasVisibleText(message) ? started.firstTextMs : undefined,
 			durationMs: message.durationMs ?? performance.now() - started.startMs,
 			outputTokens: message.usage?.output,
-		};
-		if (!record(agg, metric)) return;
+		});
+		if (!metric) return;
+		record(agg, metric);
 		completed = metric;
 		updateFooter(ctx);
 	});
@@ -243,42 +220,37 @@ export default function piTps(pi: ExtensionAPI) {
 		},
 		handler: async (args, ctx) => {
 			const arg = args.trim().toLowerCase();
-			const previous = active;
+			let next: boolean;
 			switch (arg) {
 				case "":
-					active = !active;
+					next = !active;
 					break;
 				case "on":
 				case "off":
-					active = arg === "on";
+					next = arg === "on";
 					break;
 				case "reset":
 					agg = emptyAggregates();
-					// Don't append a pre-reset response after the reset marker.
-					completed = undefined;
+					// Only requests started after the reset belong to the new window.
+					pending = completed = undefined;
 					pi.appendEntry(RESET_ENTRY, {});
 					updateFooter(ctx);
 					ctx.ui.notify("Timing averages reset.", "info");
 					return;
 				case "status":
-					// Read-only: report without appending a redundant state entry
-					// or rewriting the global value.
-					const count = agg.textCount + agg.legacyCount;
-					const detail = count ? ` ${count} response${count === 1 ? "" : "s"} · ${agg.totalTokens} output tokens / ${fmtSeconds(agg.durationMs)} request time.` : "";
-					ctx.ui.notify(`Request timing ${active ? "on" : "off"}.${detail}`, "info");
+					ctx.ui.notify(status(active, agg), "info");
 					return;
 				default:
 					ctx.ui.notify("Usage: /tps [on|off|status|reset]", "error");
 					return;
 			}
 			try {
-				writeGlobalState(active);
+				writeGlobalState(next);
 			} catch {
-				active = previous;
 				ctx.ui.notify(`Request timing unchanged: could not save ${globalStatePath()}. Check its file permissions.`, "error");
 				return;
 			}
-			pi.appendEntry(STATE_ENTRY, { active });
+			active = next;
 			// An unfinished response is discarded on off, even if enabled again
 			// before it finishes. Already completed responses are still saved.
 			if (!active) pending = undefined;
@@ -290,12 +262,7 @@ export default function piTps(pi: ExtensionAPI) {
 	function restoreBranch(ctx: ExtensionContext): void {
 		// In-flight timing belongs to the previous branch, not the restored one.
 		pending = completed = undefined;
-		const state = scanBranch(ctx.sessionManager.getBranch());
-		// Sessions without recorded state seed from the global value so they
-		// start as /tps was last set; once recorded, the session entry wins.
-		active = state.active ?? readGlobalState() ?? false;
-		if (state.active === undefined) pi.appendEntry(STATE_ENTRY, { active });
-		agg = state.agg;
+		agg = aggregatesFromBranch(ctx.sessionManager.getBranch());
 		updateFooter(ctx);
 	}
 

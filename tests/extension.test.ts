@@ -1,11 +1,21 @@
-import { afterEach, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import piTps, { METRIC_ENTRY, RESET_ENTRY, STATE_ENTRY } from "../extensions/index.ts";
+import piTps, { METRIC_ENTRY, RESET_ENTRY } from "../extensions/index.ts";
+
+const previous = process.env.PI_CODING_AGENT_DIR;
+let dir: string;
+beforeEach(() => {
+	dir = mkdtempSync(join(tmpdir(), "pi-tps-"));
+	process.env.PI_CODING_AGENT_DIR = dir;
+});
 
 afterEach(() => {
+	if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previous;
+	rmSync(dir, { recursive: true, force: true });
 	setSystemTime();
 	mock.restore();
 });
@@ -19,11 +29,10 @@ function clock() {
 	};
 }
 
-function fixture(active: boolean, saved?: unknown) {
+function fixture(...saved: unknown[]) {
 	const handlers = new Map<string, (...args: any[]) => any>();
 	const entries: Array<{ customType: string; data: unknown }> = [];
-	const branch: Array<{ type: "custom"; customType: string; data: unknown }> = [{ type: "custom", customType: STATE_ENTRY, data: { active } }];
-	if (saved) branch.push({ type: "custom", customType: METRIC_ENTRY, data: saved });
+	const branch = saved.map(data => ({ type: "custom", customType: METRIC_ENTRY, data }));
 	const renderers: string[] = [];
 	const statuses: Array<string | undefined> = [];
 	const notices: string[] = [];
@@ -32,75 +41,64 @@ function fixture(active: boolean, saved?: unknown) {
 		on: (name: string, handler: any) => handlers.set(name, handler),
 		registerCommand(name: string, command: { handler: (...args: any[]) => any }) { handlers.set(name, command.handler); },
 		registerEntryRenderer: (name: string) => renderers.push(name),
-		appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }),
+		appendEntry(customType: string, data: unknown) {
+			entries.push({ customType, data });
+			branch.push({ type: "custom", customType, data });
+		},
 	} as unknown as ExtensionAPI);
-	return { entries, renderers, statuses, notices, emit: async (name: string, event: unknown) => handlers.get(name)?.(event, ctx) };
+	return { branch, entries, renderers, statuses, notices, emit: async (name: string, event: unknown) => handlers.get(name)?.(event, ctx) };
 }
 
-test("a failed durable toggle reports an error and leaves recording unchanged", () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-tps-save-"));
-	try {
-		// A directory at the file path fails deterministically, even as root.
-		mkdirSync(join(dir, "extensions", "pi-tps.json"), { recursive: true });
-		const child = Bun.spawnSync([process.execPath, "-e", `
-			import extension from ${JSON.stringify(new URL("../extensions/index.ts", import.meta.url).href)};
-			let command; const entries = [], notices = [];
-			extension({ on() {}, registerEntryRenderer() {}, registerCommand(_, value) { command = value; }, appendEntry(...args) { entries.push(args); } });
-			const ctx = { ui: { setStatus() {}, notify(message, level) { notices.push({ message, level }); } }, sessionManager: { getBranch() { return []; } } };
-			await command.handler("on", ctx);
-			await command.handler("status", ctx);
-			console.log(JSON.stringify({ entries, notices }));
-		`], { env: { ...process.env, PI_CODING_AGENT_DIR: dir } });
-		expect(child.exitCode).toBe(0);
-		const { entries, notices } = JSON.parse(new TextDecoder().decode(child.stdout));
-		expect(entries).toEqual([]);
-		expect(notices.map((notice: { level: string }) => notice.level)).toEqual(["error", "info"]);
-		expect(notices.at(-1).message).toBe("Request timing off.");
-	} finally { rmSync(dir, { recursive: true, force: true }); }
+test("a failed write preserves the default-on preference", async () => {
+	mkdirSync(join(dir, "extensions", "pi-tps.json"), { recursive: true });
+	const f = fixture();
+	await f.emit("tps", "off");
+	await f.emit("tps", "status");
+	expect(f.notices[0]).toContain("could not save");
+	expect(f.notices[1]).toBe("Request timing on.");
+	expect(f.entries).toEqual([]);
 });
 
-test("off drops unfinished timing but preserves a response that already completed", () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-tps-toggle-"));
-	try {
-		const child = Bun.spawnSync([process.execPath, "-e", `
-			import extension from ${JSON.stringify(new URL("../extensions/index.ts", import.meta.url).href)};
-			const hooks = {}, entries = []; let command;
-			extension({ on(name, fn) { hooks[name] = fn; }, registerEntryRenderer() {}, registerCommand(_, value) { command = value; }, appendEntry(type, data) { entries.push(type); } });
-			const ctx = { ui: { setStatus() {}, notify() {} }, sessionManager: { getBranch() { return []; } } };
-			const message = { role: "assistant", timestamp: Date.now(), content: [{ type: "text", text: "answer" }], usage: { output: 10 }, stopReason: "stop" };
-			const event = { message };
-			const start = () => hooks.message_start(event, ctx);
-			const delta = () => hooks.message_update({ assistantMessageEvent: { type: "text_delta", delta: "answer" } }, ctx);
-			const end = () => hooks.message_end(event, ctx);
-			await command.handler("on", ctx);
-			start(); delta();
-			await command.handler("off", ctx);
-			await command.handler("on", ctx);
-			delta(); end(); hooks.turn_end(event, ctx);
-			start(); delta(); await Bun.sleep(2); end();
-			await command.handler("off", ctx);
-			hooks.turn_end(event, ctx); hooks.agent_end({}, ctx);
-			console.log(JSON.stringify(entries));
-		`], { env: { ...process.env, PI_CODING_AGENT_DIR: dir } });
-		expect(child.stderr.toString()).toBe("");
-		expect(child.exitCode).toBe(0);
-		expect(JSON.parse(child.stdout.toString())).toEqual([STATE_ENTRY, STATE_ENTRY, STATE_ENTRY, STATE_ENTRY, METRIC_ENTRY]);
-	} finally { rmSync(dir, { recursive: true, force: true }); }
+test("off discards unfinished requests but saves completed ones", async () => {
+	const f = fixture();
+	const tick = clock();
+	const message = { role: "assistant", timestamp: 1000, durationMs: 500, stopReason: "stop", usage: { output: 10 }, content: [] };
+	tick(1000);
+	await f.emit("message_start", { message });
+	await f.emit("tps", "off");
+	await f.emit("tps", "on");
+	await f.emit("message_end", { message });
+	await f.emit("turn_end", { message });
+	expect(f.entries).toEqual([]);
+	await f.emit("message_start", { message });
+	await f.emit("message_end", { message });
+	await f.emit("tps", "");
+	await f.emit("turn_end", { message });
+	expect(f.entries.map(e => e.customType)).toEqual([METRIC_ENTRY]);
+	expect(f.statuses.at(-1)).toBeUndefined();
 });
 
-test("saved metrics restore the footer without registering transcript rows", async () => {
-	const saved = { version: 3, ttftMs: 500, rateMs: 1000, outputTokens: 100, stopReason: "stop", rateBasis: "stream" };
-	const active = fixture(true, saved);
-	await active.emit("session_start", {});
-	expect(active.renderers).toEqual([]);
-	expect(active.statuses.at(-1)).toBe("· 0.50s · 66.7 tok/s");
-	const inactive = fixture(false, saved);
-	await inactive.emit("session_start", {});
-	expect(inactive.statuses.at(-1)).toBeUndefined();
+test("one preference overrides historical branch toggles and survives reload", async () => {
+	const saved = { version: 3, ttftMs: 500, firstTextMs: 500, rateMs: 1000, outputTokens: 100, stopReason: "stop", rateBasis: "stream" };
+	const f = fixture(saved);
+	f.branch.push({ type: "custom", customType: "tps-state", data: { active: false } });
+	await f.emit("session_start", {});
+	expect(f.renderers).toEqual([]);
+	expect(f.statuses.at(-1)).toBe("· 0.50s · 66.7 tok/s");
+	await f.emit("tps", "off");
+	await f.emit("session_tree", {});
+	expect(f.statuses.at(-1)).toBeUndefined();
+	const resumed = fixture(saved);
+	await resumed.emit("session_start", {});
+	expect(resumed.statuses.at(-1)).toBeUndefined();
+	await resumed.emit("tps", "on");
+	expect(resumed.statuses.at(-1)).toBe("· 0.50s · 66.7 tok/s");
+	expect(resumed.entries).toEqual([]);
+	expect(f.entries).toEqual([]);
 });
 
 test.each(["session_tree", "session_shutdown"])("%s discards unflushed timing", async event => {
-	const f = fixture(true);
+	const f = fixture();
 	const tick = clock();
 	await f.emit("session_start", {});
 	const message = { role: "assistant", timestamp: 1000, api: "openai-responses", stopReason: "stop", usage: { output: 100 }, content: [{ type: "text", text: "answer" }] };
@@ -117,7 +115,7 @@ test.each(["session_tree", "session_shutdown"])("%s discards unflushed timing", 
 });
 
 test("hidden Responses reasoning uses visible-text latency and the full request despite warming activity", async () => {
-	const f = fixture(true);
+	const f = fixture();
 	const tick = clock();
 	await f.emit("session_start", {});
 	tick(800);
@@ -137,7 +135,7 @@ test("hidden Responses reasoning uses visible-text latency and the full request 
 });
 
 test("provider duration excludes slow earlier message_end handlers", async () => {
-	const f = fixture(true);
+	const f = fixture();
 	const tick = clock();
 	await f.emit("session_start", {});
 	tick(1000);
@@ -155,7 +153,7 @@ test("provider duration excludes slow earlier message_end handlers", async () =>
 
 // Pi can dispatch queued events after their shared partial has already advanced.
 async function replay(content: object[], updates: [number, object][]) {
-	const f = fixture(true);
+	const f = fixture();
 	const tick = clock();
 	await f.emit("session_start", {});
 	tick(1000);
@@ -197,7 +195,7 @@ test("a later text_end can supply the first visible content after blank output",
 
 test.each([0, 1, undefined])("reasoning metadata (%s) and chunking never change throughput", async reasoning => {
 	for (const chunks of [[6000], [6000, 6001], [6000, 19000]]) {
-		const f = fixture(true);
+		const f = fixture();
 		const tick = clock();
 		await f.emit("session_start", {});
 		tick(1000);
@@ -212,18 +210,18 @@ test.each([0, 1, undefined])("reasoning metadata (%s) and chunking never change 
 		await f.emit("turn_end", { message });
 		await f.emit("agent_end", {});
 		expect(f.entries).toHaveLength(1);
-		const resumed = fixture(true, JSON.parse(JSON.stringify(f.entries[0]!.data)));
+		const resumed = fixture(JSON.parse(JSON.stringify(f.entries[0]!.data)));
 		await resumed.emit("session_start", {});
 		expect(resumed.statuses.at(-1)).toBe("· 5.00s · 40.0 tok/s");
 		expect(f.statuses.at(-1)).toBe(resumed.statuses.at(-1));
 		await resumed.emit("tps", "status");
-		expect(resumed.notices).toEqual(["Request timing on. 1 response · 1000 output tokens / 25.00s request time."]);
+		expect(resumed.notices).toEqual(["Request timing on. 1 request\nFirst visible text: 5.00s (1 of 1)\nThroughput: 40.0 tok/s (1000 output tokens / 25.00s)"]);
 		expect(resumed.entries).toEqual([]);
 	}
 });
 
 test("agent_end flushes once and excludes time between model requests", async () => {
-	const f = fixture(true);
+	const f = fixture();
 	const tick = clock();
 	await f.emit("session_start", {});
 	for (const [timestamp, duration, output] of [[1000, 1000, 50], [60000, 3000, 30]] as const) {
@@ -242,13 +240,13 @@ test("agent_end flushes once and excludes time between model requests", async ()
 });
 
 test("restoring a saved delivery burst includes the wait before first output", async () => {
-	const f = fixture(true, { version: 3, ttftMs: 2934, firstTextMs: 2934, rateMs: 33.92, outputTokens: 64, stopReason: "stop", rateBasis: "stream" });
+	const f = fixture({ version: 3, ttftMs: 2934, firstTextMs: 2934, rateMs: 33.92, outputTokens: 64, stopReason: "stop", rateBasis: "stream" });
 	await f.emit("session_start", {});
 	expect(f.statuses.at(-1)).toBe("· 2.93s · 21.6 tok/s");
 });
 
 test.each(["error", "aborted", "unknown", "stop", "length"])("completion and reset before turn_end: %s", async stopReason => {
-	const f = fixture(true);
+	const f = fixture();
 	const tick = clock();
 	await f.emit("session_start", {});
 	tick(1000);
@@ -269,7 +267,7 @@ test.each(["error", "aborted", "unknown", "stop", "length"])("completion and res
 });
 
 test("agy-bridge usage does not produce a metric, even with visible output and a successful stop", async () => {
-	const f = fixture(true);
+	const f = fixture();
 	const tick = clock();
 	await f.emit("session_start", {});
 	tick(1000);
@@ -288,8 +286,34 @@ test("agy-bridge usage does not produce a metric, even with visible output and a
 	expect(f.statuses).toEqual([undefined]);
 });
 
-test("measurements follow visible text, not turn endings", async () => {
-	const f = fixture(true);
+test("tool-only status reports throughput without inventing first text", async () => {
+	const f = fixture({ version: 4, durationMs: 2500, outputTokens: 110 });
+	await f.emit("session_start", {});
+	expect(f.statuses.at(-1)).toBeUndefined();
+	await f.emit("tps", "status");
+	expect(f.notices.at(-1)).toContain("First visible text: not observed (0 of 1)\nThroughput: 44.0 tok/s");
+});
+
+test("reset excludes a request already streaming and leaves other branches intact", async () => {
+	const f = fixture({ version: 4, durationMs: 25000, firstTextMs: 15500, outputTokens: 1100 });
+	const tick = clock();
+	await f.emit("session_start", {});
+	const message = { role: "assistant", timestamp: 1000, durationMs: 1000, stopReason: "stop", usage: { output: 50 }, content: [] };
+	tick(1000);
+	await f.emit("message_start", { message });
+	await f.emit("tps", "reset");
+	await f.emit("message_end", { message });
+	await f.emit("agent_end", {});
+	await f.emit("session_tree", {});
+	expect(f.statuses.at(-1)).toBeUndefined();
+	expect(f.entries).toEqual([{ customType: RESET_ENTRY, data: {} }]);
+	f.branch.pop();
+	await f.emit("session_tree", {});
+	expect(f.statuses.at(-1)).toBe("· 15.50s · 44.0 tok/s");
+});
+
+test("tool-only responses contribute throughput but not visible latency", async () => {
+	const f = fixture();
 	const tick = clock();
 	await f.emit("session_start", {});
 	tick(1000);
@@ -303,11 +327,20 @@ test("measurements follow visible text, not turn endings", async () => {
 	await f.emit("message_end", { message: toolTurn });
 	await f.emit("turn_end", { message: toolTurn });
 	const silentTurn = { role: "assistant", timestamp: 2000, api: "anthropic-messages", stopReason: "toolUse", usage: { output: 50, reasoning: 0 }, content: [{ type: "toolCall", toolName: "codemode" }] };
+	tick(2000);
 	await f.emit("message_start", { message: silentTurn });
 	tick(2100);
 	await f.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", delta: "thinking" } });
 	tick(2300);
 	await f.emit("message_end", { message: silentTurn });
 	await f.emit("turn_end", { message: silentTurn });
-	expect(f.entries).toEqual([{ customType: METRIC_ENTRY, data: { version: 4, firstTextMs: 200, durationMs: 500, outputTokens: 100 } }]);
+	expect(f.entries).toHaveLength(2);
+	expect(f.statuses.at(-1)).toBe("· 0.20s · 188 tok/s");
+	await f.emit("session_tree", {});
+	expect(f.statuses.at(-1)).toBe("· 0.20s · 188 tok/s");
+	await f.emit("tps", "status");
+	expect(f.notices.at(-1)).toContain("0.20s (1 of 2)");
+	await f.emit("tps", "reset");
+	await f.emit("session_tree", {});
+	expect(f.statuses.at(-1)).toBeUndefined();
 });

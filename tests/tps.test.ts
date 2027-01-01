@@ -5,7 +5,6 @@ import { describe, expect, test } from "bun:test";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
-	activeFromBranch,
 	aggregatesFromBranch,
 	emptyAggregates,
 	fmtTps,
@@ -13,7 +12,6 @@ import {
 	METRIC_ENTRY,
 	readGlobalState,
 	RESET_ENTRY,
-	STATE_ENTRY,
 	summaryLine,
 	writeGlobalState,
 } from "../extensions/index.ts";
@@ -53,6 +51,7 @@ describe("saved metrics", () => {
 		const fresh = { version: 4, durationMs: 2000, firstTextMs: 500, outputTokens: 50 };
 		for (const value of [null, "100", NaN, Infinity, -1, undefined]) {
 			for (const field of ["firstTextMs", "durationMs", "outputTokens"]) {
+				if (field === "firstTextMs" && value === undefined) continue;
 				expect(aggregatesFromBranch(branch([METRIC_ENTRY, { ...fresh, [field]: value }]))).toEqual(emptyAggregates());
 			}
 			for (const field of ["ttftMs", "rateMs", "outputTokens"]) {
@@ -76,28 +75,6 @@ describe("hasVisibleText", () => {
 	});
 });
 
-describe("activeFromBranch", () => {
-	test("last state entry on the branch wins", () => {
-		expect(
-			activeFromBranch(
-				branch(
-					[STATE_ENTRY, { active: true }],
-					["other", { active: false }],
-					[STATE_ENTRY, { active: false }],
-				),
-			),
-		).toBe(false);
-	});
-	test("missing state returns undefined", () => {
-		expect(activeFromBranch([])).toBeUndefined();
-		expect(activeFromBranch(branch(["other", { active: true }]))).toBeUndefined();
-	});
-	test("ignores malformed state entries", () => {
-		expect(activeFromBranch(branch([STATE_ENTRY, null]))).toBeUndefined();
-		expect(activeFromBranch(branch([STATE_ENTRY, { active: true }], [STATE_ENTRY, { active: "false" }]))).toBe(true);
-	});
-});
-
 describe("aggregatesFromBranch", () => {
 	test("aggregates every usable metric on the branch", () => {
 		const agg = aggregatesFromBranch(
@@ -106,7 +83,7 @@ describe("aggregatesFromBranch", () => {
 				[METRIC_ENTRY, metric({ outputTokens: 50, rateMs: 1000 })],
 			),
 		);
-		expect(agg).toEqual({ ...emptyAggregates(), totalTokens: 150, durationMs: 5000, legacySumMs: 2000, legacyCount: 2 });
+		expect(agg).toEqual({ ...emptyAggregates(), totalTokens: 150, durationMs: 5000, requests: 2 });
 	});
 	test("excludes old agy-bridge metrics across tool results without dropping other providers", () => {
 		const response = (api: string) => ({
@@ -144,7 +121,7 @@ describe("aggregatesFromBranch", () => {
 				[METRIC_ENTRY, metric({ outputTokens: 25, rateMs: 500, ttftMs: 250, firstTextMs: 400, rateBasis: "request" })],
 			),
 		);
-		expect(agg).toEqual({ ...emptyAggregates(), totalTokens: 25, durationMs: 500, textSumMs: 400, textCount: 1 });
+		expect(agg).toEqual({ ...emptyAggregates(), totalTokens: 25, durationMs: 500, requests: 1, textSumMs: 400, textCount: 1 });
 	});
 	test("a reset marker with null data still clears", () => {
 		const agg = aggregatesFromBranch(branch([METRIC_ENTRY, metric()], [RESET_ENTRY, null]));
@@ -161,7 +138,7 @@ describe("aggregatesFromBranch", () => {
 			),
 		);
 		expect(agg.totalTokens).toBe(300);
-		expect(agg.legacyCount).toBe(1);
+		expect(agg.requests).toBe(1);
 	});
 });
 
@@ -222,10 +199,12 @@ describe("summaryLine", () => {
 	test("shows nothing before the first measurement", () => {
 		expect(summaryLine(emptyAggregates())).toBeUndefined();
 	});
-	test("shows averages once measurements exist", () => {
-		expect(summaryLine(aggregatesFromBranch(branch([METRIC_ENTRY, metric({ ttftMs: 8820, rateBasis: "request" })])))).toBe(
-			"8.82s · 27.2 tok/s",
-		);
+	test("keeps the footer hidden until a real visible latency exists", () => {
+		const tool = { version: 4, durationMs: 5000, outputTokens: 100 };
+		const text = { version: 4, durationMs: 20000, outputTokens: 1000, firstTextMs: 15500 };
+		expect(summaryLine(aggregatesFromBranch(branch([METRIC_ENTRY, tool])))).toBeUndefined();
+		expect(summaryLine(aggregatesFromBranch(branch([METRIC_ENTRY, metric()])))).toBeUndefined();
+		expect(summaryLine(aggregatesFromBranch(branch([METRIC_ENTRY, tool], [METRIC_ENTRY, text])))).toBe("15.50s · 44.0 tok/s");
 	});
 	test("prefers visible-text latency without blending legacy timing into the footer", () => {
 		const saved = metric({ outputTokens: 100, rateMs: 1000, ttftMs: 500 });

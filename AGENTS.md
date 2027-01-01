@@ -10,7 +10,7 @@ Pi loads the TypeScript entrypoint directly; there is no build step.
 ## Architecture
 
 - `extensions/index.ts` owns Pi lifecycle hooks, timing capture, the `/tps` command, and footer rendering.
-- `tps-metric` entries and `tps-reset` markers persist timing and branch resets without rendering in the transcript. Record completed turns that emitted visible text, including text alongside tool calls. On/off controls new measurements and the footer without dropping saved data.
+- `tps-metric` entries and `tps-reset` markers persist timing and branch resets without rendering in the transcript. Count all completed requests with usable output and duration toward throughput, including tool-only requests. Only observed visible text contributes latency. Enablement is a global preference, not branch state.
 - Use the assistant message timestamp for request timing; the global payload hook also fires for background cache warming and cannot correlate requests.
 - Use full request duration for every measured response. Prefer Pi’s duration over handler dispatch time. Normalize older stream windows by adding the saved wait before first output exactly once.
 - The extension never changes request handling; it only observes request/message events and renders.
